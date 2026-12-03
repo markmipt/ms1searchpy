@@ -1,10 +1,11 @@
 import os
 import numpy as np
+from itertools import compress
 from scipy.stats import scoreatpercentile, rankdata
 from scipy.optimize import curve_fit
 import operator
 from copy import copy, deepcopy
-from collections import defaultdict
+from collections import defaultdict, Counter
 from pyteomics import parser, mass, auxiliary as aux, achrom
 try:
     from pyteomics import cmass
@@ -15,9 +16,9 @@ import tempfile
 import pandas as pd
 import matplotlib
 matplotlib.use('Agg')
-import multiprocessing
-from multiprocessing import Queue, Process, cpu_count
-multiprocessing.set_start_method('fork', force=True)
+# import multiprocessing
+# from multiprocessing import Queue, Process, cpu_count
+# multiprocessing.set_start_method('fork', force=True)
 try:
     import seaborn
     seaborn.set(rc={'axes.facecolor':'#ffffff'})
@@ -39,6 +40,8 @@ from sklearn import metrics
 import csv
 import ast
 from math import factorial, ceil
+import psm_utils
+import deeplc
 
 from scipy.spatial import cKDTree
 def RNHS3(spectrum, theoretical, acc, acc_ppm=False, position=False):
@@ -114,6 +117,228 @@ def RNHS3(spectrum, theoretical, acc, acc_ppm=False, position=False):
     return {'i_matched': i_matched, 'score': outscore, 'match': match, 'sumI': sumI, 'dist': dist_all, 'total_matched': total_matched, 'score_std': 0, 'RNHS': score}
 
 
+def get_best_model(deeplc_path, trans_table, ns, nr, ns2, nr2, false_seqs, true_seqs_full_for_calibration, false_ids, false_rts, args):
+
+    if deeplc_path:
+
+
+        nsx2 = [utils.mods_for_deepLC4(seq, trans_table) for seq in ns2]
+        nsx = [utils.mods_for_deepLC4(seq, trans_table) for seq in ns]
+
+        # nsx2 = [utils.mods_for_deepLC4(seq, aa_to_psi) for seq in ns2]
+        # nsx = [utils.mods_for_deepLC4(seq, aa_to_psi) for seq in ns]
+
+        psm_list_tmp = []
+        for idx, (pepseq, peprt) in enumerate(zip(nsx2, nr2)):
+            psm_list_tmp.append(psm_utils.PSM(peptidoform=pepseq, spectrum_id=idx+1, retention_time=peprt))
+        psms_list_calib = psm_utils.PSMList(psm_list=psm_list_tmp)
+
+        psm_list_tmp = []
+        for idx, (pepseq, peprt) in enumerate(zip(nsx, nr)):
+            psm_list_tmp.append(psm_utils.PSM(peptidoform=pepseq, spectrum_id=idx+1, retention_time=peprt))
+        psms_list_check = psm_utils.PSMList(psm_list=psm_list_tmp)
+
+        psm_list_tmp = []
+        false_seqs_list = list(set(false_seqs))
+        for idx, pepseq in enumerate(false_seqs_list):
+            psm_list_tmp.append(psm_utils.PSM(peptidoform=pepseq, spectrum_id=idx+1, retention_time=0))
+        psm_list_false = psm_utils.PSMList(psm_list=psm_list_tmp)
+
+
+        preds_all_calib = deeplc.predict(psms_list_calib, return_matrix=True)
+        preds_all_check = deeplc.predict(psms_list_check, return_matrix=True)
+        preds_all_false = deeplc.predict(psm_list_false, return_matrix=True)
+
+        # dlc = DeepLC(verbose=False, batch_num=args['deeplc_batch_num'], path_model=path_model, write_library=write_library, use_library=path_to_lib, pygam_calibration=False)
+
+        df_for_check = pd.DataFrame({
+            'seq': ns,
+            # 'modifications': [utils.mods_for_deepLC(seq, aa_to_psi) for seq in ns],
+            'tr': nr,
+        })
+
+
+        rt_min_clip = min(nr2)
+        rt_max_clip = max(nr2)
+
+        XRT_sigma_best = 1e6
+        best_calib = None
+
+        if args['deeplc_model'] >= 0:
+            check_range = [args['deeplc_model'], ]
+        else:
+            check_range = range(len(preds_all_calib[0]))
+
+        ar_sigmas = []
+        ar_scores = []
+        final_ranks = []
+
+        len_nr_koef = int(len(nr) * 0.33)
+
+        false_seqs_arr = np.asarray(false_seqs_list)
+        sort_idx = np.argsort(false_seqs_arr)
+        mapped_indices = sort_idx[np.searchsorted(false_seqs_arr, false_seqs, sorter=sort_idx)]
+
+        cal_set = set(true_seqs_full_for_calibration)
+        unique_is_target = np.fromiter((s in cal_set for s in false_seqs_arr), dtype=bool, count=len(false_seqs_arr))
+        idx_for_v1 = unique_is_target[mapped_indices]
+        n_v1 = int(idx_for_v1.sum())
+
+        id_order = np.argsort(false_ids)
+        s_ids = false_ids[id_order]
+        combined_idx = mapped_indices[id_order]
+        false_rts_sorted = false_rts[id_order]
+        is_target_bool = idx_for_v1[id_order]
+
+        n_total = len(s_ids)
+        starts = np.empty(n_total, dtype=bool)
+        starts[0] = True
+        starts[1:] = s_ids[1:] != s_ids[:-1]
+
+        start_indices = np.flatnonzero(starts)
+        group_sizes = np.diff(np.append(start_indices, n_total))
+        group_ids = np.repeat(np.arange(len(start_indices)), group_sizes)
+
+        target_rows = np.flatnonzero(is_target_bool)
+        target_groups = group_ids[target_rows]
+        target_combined_idx = combined_idx[target_rows]
+        target_rts = false_rts_sorted[target_rows]
+
+        target_dtype = preds_all_calib.dtype
+        precomputed_mtr = utils._chunked_median(np.asarray(nr2, dtype=target_dtype), split_cal=25)
+
+        preds_calib_mat = np.asarray(preds_all_calib[:, check_range])
+        preds_check_mat = np.asarray(preds_all_check[:, check_range])
+
+        n_models = len(check_range)
+        calibrations = [None] * n_models
+        sigmas = np.empty(n_models, dtype=np.float64)
+
+        for i in range(n_models):
+            cal_params = utils.calibrate_preds_func_for_sorted(
+                measured_tr=nr2,
+                predicted_tr=preds_calib_mat[:, i],
+                split_cal=25,
+                precomputed_mtr_mean=precomputed_mtr,
+            )
+            preds3 = np.clip(utils.calibration_core2(preds_check_mat[:, i], cal_params), rt_min_clip, rt_max_clip)
+            rt_diff_abs = np.abs(preds3 - nr)
+            sigmas[i] = np.partition(rt_diff_abs, len_nr_koef)[len_nr_koef] / 0.675
+            calibrations[i] = cal_params
+
+        del preds_calib_mat, preds_check_mat
+
+        order = np.argsort(sigmas)
+        ar_sigmas = sigmas.tolist()
+        ar_scores = [0.001] * n_models
+        final_ranks = (sigmas / 0.001).tolist()
+        best_model_score = 1e6
+
+        diffs_by_id = np.empty(n_total, dtype=np.float64)
+
+        for i in order:
+            sigma = sigmas[i]
+            if sigma > best_model_score:
+                break
+
+            model_idx = check_range[i]
+            preds2_false = np.asarray(preds_all_false[:, model_idx])
+            preds_false = np.clip(utils.calibration_core2(preds2_false, calibrations[i]), rt_min_clip, rt_max_clip)
+
+            np.subtract(preds_false[combined_idx], false_rts_sorted, out=diffs_by_id)
+            np.abs(diffs_by_id, out=diffs_by_id)
+
+            group_mins = np.minimum.reduceat(diffs_by_id, start_indices)
+
+            target_diffs = np.abs(preds_false[target_combined_idx] - target_rts)
+            target_is_min = (target_diffs == group_mins[target_groups])
+
+            if np.any(target_is_min):
+                is_min = (diffs_by_id == np.repeat(group_mins, group_sizes))
+                min_counts = np.add.reduceat(is_min.view(np.uint8), start_indices)
+                v_score = np.count_nonzero(target_is_min & (min_counts[target_groups] == 1)) / n_v1
+            else:
+                v_score = 0.0
+
+            if v_score > 0:
+                final_rank = sigma / v_score
+                ar_scores[i] = v_score
+                final_ranks[i] = final_rank
+                if final_rank <= best_model_score:
+                    best_model_score = final_rank
+
+
+
+        final_ranks = np.array(final_ranks)
+
+        model_idx = np.argmin(final_ranks)
+        top5_indices = np.argsort(final_ranks)[:5]
+
+        for i in top5_indices:
+            logger.info(
+                'Top DeepLC model #%d | final_rank: %.4f | score: %.4f | RT std: %.2f min',
+                check_range[i], final_ranks[i], ar_scores[i], ar_sigmas[i]
+            )
+
+
+        preds2_calib = preds_all_calib[:, model_idx]
+        calibrate_dict = utils.calibrate_preds_func_for_sorted(measured_tr=nr2, predicted_tr=preds2_calib, split_cal=25)
+
+        best_calib = (calibrate_dict, rt_min_clip, rt_max_clip, model_idx)
+        logger.info('Using DeepLC model #%d', model_idx)
+
+        calibrate_dict, rt_min_clip, rt_max_clip, model_idx = best_calib
+        preds2_check = np.array([preds_current[model_idx] for preds_current in preds_all_check])
+        preds3 = utils.calibration_core2(preds2_check, calibrate_dict)
+        preds3 = preds3.clip(rt_min_clip, rt_max_clip)
+
+        df_for_check['pr'] = preds3
+
+        rt_diff_tmp = df_for_check['pr'] - df_for_check['tr']
+
+
+        if args['rd_correction'] == 1:
+            df_for_check['rt_diff_tmp'] = df_for_check['pr'] - df_for_check['tr']
+            df_for_check['plen'] = df_for_check['seq'].apply(lambda x: len(x))
+            rt_cor_dict = df_for_check.groupby('plen')['rt_diff_tmp'].median().to_dict()
+
+            min_key_cor = min(list(rt_cor_dict.keys()))
+            max_key_cor = max(list(rt_cor_dict.keys()))
+
+            for plen in range(args['lmin'], args['lmax']+1):
+                if plen not in rt_cor_dict:
+                    if plen < min_key_cor:
+                        rt_cor_dict[plen] = rt_cor_dict[min_key_cor]
+                    elif plen > max_key_cor:
+                        rt_cor_dict[plen] = rt_cor_dict[max_key_cor]
+                    else:
+                        logger.info('???')
+            
+
+            rt_diff_tmp = df_for_check.apply(lambda x: x['rt_diff_tmp'] - rt_cor_dict[x['plen']], axis=1)
+
+        else:
+            rt_cor_dict = False
+
+        opt_bin_val = opt_bin(rt_diff_tmp)
+        XRT_shift, XRT_sigma, covvalue = calibrate_RT_gaus(opt_bin_val, -min(rt_diff_tmp), max(rt_diff_tmp), rt_diff_tmp, zero_shift=False)
+
+    else:
+
+        RC = achrom.get_RCs_vary_lcp(ns, nr, metric='mae')
+        RT_pred = np.array([achrom.calculate_RT(s, RC) for s in ns])
+
+        rt_diff_tmp = RT_pred - nr
+
+        rt_min_clip = min(nr)
+        rt_max_clip = max(nr)
+
+        XRT_shift, XRT_sigma, covvalue = calibrate_RT_gaus_full(rt_diff_tmp, zero_shift=False)
+        rt_cor_dict = False
+        best_calib = False
+
+    return XRT_shift, XRT_sigma, covvalue, rt_min_clip, rt_max_clip, rt_cor_dict, best_calib
+
 
 def divide_chunks(l, n):
     for i in range(0, len(l), n):
@@ -187,20 +412,29 @@ def worker_RT(qin, qout, shift, step, RC=False, ns=False, nr=False, win_sys=Fals
         qout.put(None)
 
 
+def get_sigma_simple(rt_diff_tmp):
+    rt_diff_tmp_abs = np.abs(rt_diff_tmp)
+    rt_diff_tmp = rt_diff_tmp[np.argsort(rt_diff_tmp_abs)]
+    len_rt_diff_tmp = len(rt_diff_tmp)
+    return max(np.abs(rt_diff_tmp[:int(len_rt_diff_tmp*0.25)])) / 0.3186
 
 def get_best_calibration_thresholds(args, resdict2, Is, pept_prot, protsN, isdecoy_key, prefix, escore, isdecoy):
 
     best_ids = 0
     best_intensity_calibration = 0
-    I_arr = np.array([Is[iorig] for iorig in resdict2['iorig']])
+    I_arr = Is[resdict2['iorig']]
 
-    i_range_check = []
-    for perc_val in range(5, 105, 5):
-        i_range_check.append(scoreatpercentile(I_arr, perc_val))
+    # i_range_check = []
+    # for perc_val in range(5, 100, 5):
+    #     i_range_check.append(scoreatpercentile(I_arr, perc_val))
+    i_range_check = np.percentile(I_arr, range(5, 100, 5))[::-1]
 
-
+    cnt_worse = 0
 
     for cur_intensity_calibration in i_range_check:
+
+        if cnt_worse >= 3:
+            break
 
         e_ind = I_arr >= cur_intensity_calibration
         resdict3 = filter_results(resdict2, e_ind)
@@ -212,15 +446,34 @@ def get_best_calibration_thresholds(args, resdict2, Is, pept_prot, protsN, isdec
             # Calculate basic protein scores including homologues
             prots_spc, p = calc_protein_scores(p1, pept_prot, protsN, isdecoy_key, prefix, best_base_results=False, p=False, hide_output=True)
 
-            filtered_prots000 = aux.filter(prots_spc.items(), fdr=0.05, key=escore, is_decoy=isdecoy, remove_decoy=True, formula=1,
-                                        full_output=True)
+            n = len(prots_spc)
+
+            scores = np.fromiter((escore(x) for x in prots_spc.items()), dtype=np.float64, count=n)
+            decoys = np.fromiter((isdecoy(x) for x in prots_spc.items()), dtype=bool, count=n)
+            decoys_sorted = decoys[np.argsort(scores)]
+            cum_decoys = np.cumsum(decoys_sorted)
+            valid = np.flatnonzero(cum_decoys <= (0.05 / 1.05) * np.arange(1, n + 1))
+            if valid.size:
+                cutoff = valid[-1]
+                identified_proteins = int((cutoff + 1) - cum_decoys[cutoff])
+            else:
+                identified_proteins = 0
+
+            # identified_proteins = len(aux.filter(prots_spc.items(), fdr=0.05, key=escore, is_decoy=isdecoy, remove_decoy=True, formula=1,
+            #                             full_output=True))
+            # filtered_prots000 = aux.filter(prots_spc.items(), fdr=0.05, key=escore, is_decoy=isdecoy, remove_decoy=True, formula=1,
+            #                             full_output=True)
 
             # identified_proteins000 = len(filtered_prots000)
-            identified_proteins = len(filtered_prots000)
+            # identified_proteins = len(filtered_prots000)
 
             if identified_proteins >= best_ids:
                 best_ids = identified_proteins
                 best_intensity_calibration = cur_intensity_calibration
+                cnt_worse = 0
+            else:
+                cnt_worse += 1
+
     return best_intensity_calibration
 
 
@@ -235,55 +488,91 @@ def calc_protein_scores(p1, pept_prot, protsN, isdecoy_key, prefix, best_base_re
     else:
         sorted_proteins_names_dict = False
 
+    prots_spc2 = Counter()#defaultdict(set)
+    # for pep, proteins in pept_prot.items():
+    for pep in p1:
+        proteins = pept_prot[pep]
+        # if pep in p1:
+        if sorted_proteins_names_dict is not False:
+            best_pos = min(sorted_proteins_names_dict[k] for k in proteins)
+            for protein in proteins:
+                if sorted_proteins_names_dict[protein] == best_pos:
+                    # prots_spc2[protein].add(pep)
+                    prots_spc2[protein] += 1
+        else:
+            for protein in proteins:
+                # prots_spc2[protein].add(pep)
+                prots_spc2[protein] += 1
 
-    prots_spc2 = defaultdict(set)
-    for pep, proteins in pept_prot.items():
-        if pep in p1:
-            if sorted_proteins_names_dict is not False:
-                best_pos = min(sorted_proteins_names_dict[k] for k in proteins)
-                for protein in proteins:
-                    if sorted_proteins_names_dict[protein] == best_pos:
-                        prots_spc2[protein].add(pep)
-            else:
-                for protein in proteins:
-                    prots_spc2[protein].add(pep)
 
+    names_list = list(protsN.keys())
+    n_arr = np.fromiter(protsN.values(), dtype=np.int64, count=len(names_list))
+    v_arr = np.array([prots_spc2[k] for k in names_list], dtype=np.int64)
+    # v_arr = np.fromiter(
+        # (len(prots_spc2[k]) if k in prots_spc2 else 0 for k in names_list),
+        # dtype=np.int64,
+        # count=len(names_list)
+    # )
 
-    for k in protsN:
-        if k not in prots_spc2:
-            prots_spc2[k] = set([])
-    prots_spc = dict((k, len(v)) for k, v in prots_spc2.items())
+    # for k in protsN:
+    #     if k not in prots_spc2:
+    #         prots_spc2[k] = set([])
+    # prots_spc = dict((k, len(v)) for k, v in prots_spc2.items())
 
-    names_arr = np.array(list(prots_spc.keys()))
-    v_arr = np.array(list(prots_spc.values()))
-    n_arr = np.array([protsN[k] for k in prots_spc])
+    # names_arr = np.array(list(prots_spc.keys()))
+    # v_arr = np.array(list(prots_spc.values()))
+    # n_arr = np.array([protsN[k] for k in prots_spc])
 
     if p is False:
-        top100decoy_score = [prots_spc.get(dprot, 0) for dprot in protsN if isdecoy_key(dprot)]
-        top100decoy_N = [val for key, val in protsN.items() if isdecoy_key(key)]
-        p = np.mean(top100decoy_score) / np.mean(top100decoy_N)
-        # logger.info('Probability of random match for theoretical peptide = %.3f', (np.mean(top100decoy_score) / np.mean(top100decoy_N)))
+        decoy_mask = np.fromiter((isdecoy_key(k) for k in names_list), dtype=bool, count=len(names_list))
+        p = v_arr[decoy_mask].mean() / n_arr[decoy_mask].mean()
         if not hide_output:
-            logger.info('Probability of random match for theoretical peptide = %.3f', (np.mean(top100decoy_score) / np.mean(top100decoy_N)))
+            logger.info('Probability of random match for theoretical peptide = %.3f', p)
 
 
-    prots_spc = dict()
+    # if p is False:
+    #     top100decoy_score = [prots_spc.get(dprot, 0) for dprot in protsN if isdecoy_key(dprot)]
+    #     top100decoy_N = [val for key, val in protsN.items() if isdecoy_key(key)]
+    #     p = np.mean(top100decoy_score) / np.mean(top100decoy_N)
+    #     # logger.info('Probability of random match for theoretical peptide = %.3f', (np.mean(top100decoy_score) / np.mean(top100decoy_N)))
+    #     if not hide_output:
+    #         logger.info('Probability of random match for theoretical peptide = %.3f', (np.mean(top100decoy_score) / np.mean(top100decoy_N)))
+
+
+    # prots_spc = dict()
     all_pvals = utils.calc_sf_all(v_arr, n_arr, p)
-    for idx, k in enumerate(names_arr):
-        prots_spc[k] = all_pvals[idx]
+    prots_spc = dict(zip(names_list, all_pvals))
+    # for idx, k in enumerate(names_arr):
+    #     prots_spc[k] = all_pvals[idx]
 
     if best_base_results is not False:
         checked = set()
+        prefix_len = len(prefix)
         for k, v in list(prots_spc.items()):
             if k not in checked:
                 if isdecoy_key(k):
-                    if prots_spc.get(k.replace(prefix, ''), -1e6) > v:
+                    target_k = k[prefix_len:]# if k.startswith(prefix) else k.replace(prefix, '')
+                    if prots_spc.get(target_k, -1e6) > v:
                         del prots_spc[k]
-                        checked.add(k.replace(prefix, ''))
+                        checked.add(target_k)
                 else:
-                    if prots_spc.get(prefix + k, -1e6) > v:
+                    decoy_k = prefix + k
+                    if prots_spc.get(decoy_k, -1e6) > v:
                         del prots_spc[k]
-                        checked.add(prefix + k)
+                        checked.add(decoy_k)
+
+    # if best_base_results is not False:
+    #     checked = set()
+    #     for k, v in list(prots_spc.items()):
+    #         if k not in checked:
+    #             if isdecoy_key(k):
+    #                 if prots_spc.get(k.replace(prefix, ''), -1e6) > v:
+    #                     del prots_spc[k]
+    #                     checked.add(k.replace(prefix, ''))
+    #             else:
+    #                 if prots_spc.get(prefix + k, -1e6) > v:
+    #                     del prots_spc[k]
+    #                     checked.add(prefix + k)
 
     return prots_spc, p
 
@@ -341,6 +630,9 @@ def final_iteration(resdict, mass_diff, rt_diff, pept_prot, protsN, base_out_nam
         cnt_target_final = 0
         cnt_decoy_final = 0
 
+        names_arr = np.array(list(protsN.keys()))
+        n_arr = np.array([protsN[k] for k in names_arr])
+
         while 1:
             if not prots_spc2:
 
@@ -353,31 +645,27 @@ def final_iteration(resdict, mass_diff, rt_diff, pept_prot, protsN, base_out_nam
                 for k in protsN:
                     if isdecoy_key(k):
                         decoy_set.add(k)
-                # decoy_set = list(decoy_set)
 
 
                 prots_spc2 = defaultdict(set)
-                for pep, proteins in pept_prot.items():
-                    if pep in p1:
-                        for protein in proteins:
-                            prots_spc2[protein].add(pep)
+                for pep in p1:
+                    proteins = pept_prot[pep]
+                # for pep, proteins in pept_prot.items():
+                #     if pep in p1:
+                    for protein in proteins:
+                        prots_spc2[protein].add(pep)
+                unstable_prots = set(prots_spc2.keys())
 
                 for k in protsN:
                     if k not in prots_spc2:
                         prots_spc2[k] = set([])
                 prots_spc2 = dict(prots_spc2)
-                unstable_prots = set(prots_spc2.keys())
 
                 top100decoy_N = sum([val for key, val in protsN.items() if isdecoy_key(key)])
 
-                names_arr = np.array(list(prots_spc2.keys()))
-                n_arr = np.array([protsN[k] for k in names_arr])
-
-                tmp_spc_new = dict((k, len(v)) for k, v in prots_spc2.items())
+                tmp_spc_new = {k: len(prots_spc2[k]) if k in prots_spc2 else 0 for k in protsN}
 
 
-                # top100decoy_score_tmp = [tmp_spc_new.get(dprot, 0) for dprot in decoy_set]
-                # top100decoy_score_tmp_sum = float(sum(top100decoy_score_tmp))
                 top100decoy_score_tmp = {dprot: tmp_spc_new.get(dprot, 0) for dprot in decoy_set}
                 top100decoy_score_tmp_sum = float(sum(top100decoy_score_tmp.values()))
 
@@ -394,18 +682,22 @@ def final_iteration(resdict, mass_diff, rt_diff, pept_prot, protsN, base_out_nam
             n_change = set(protsN[k] for k in unstable_prots)
             if len(best_match_dict) == 0:
                 n_change = sorted(n_change)
+            # for n_val in n_change:
+            #     for k in n_map_dict[n_val]:
+            #         v = prots_spc[k]
+            #         if n_val not in best_match_dict or v > prots_spc[best_match_dict[n_val]]:
+            #             best_match_dict[n_val] = k
+
+            get_spc = prots_spc.get
             for n_val in n_change:
-                for k in n_map_dict[n_val]:
-                    v = prots_spc[k]
-                    if n_val not in best_match_dict or v > prots_spc[best_match_dict[n_val]]:
-                        best_match_dict[n_val] = k
+                cur_best = best_match_dict.get(n_val)
+                if cur_best is None or cur_best in unstable_prots:
+                    best_match_dict[n_val] = max(n_map_dict[n_val], key=get_spc)
+
+
             n_arr_small = []
             names_arr_small = []
             v_arr_small = []
-            # for k, v in best_match_dict.items():
-            #     n_arr_small.append(k)
-            #     names_arr_small.append(v)
-            #     v_arr_small.append(prots_spc[v])
 
 
 
@@ -422,10 +714,6 @@ def final_iteration(resdict, mass_diff, rt_diff, pept_prot, protsN, base_out_nam
                     v_arr_small.append(prots_spc[v])
 
 
-            prots_spc_basic = dict()
-            all_pvals = utils.calc_sf_all(np.array(v_arr_small), n_arr_small, p)
-            for idx, k in enumerate(names_arr_small):
-                prots_spc_basic[k] = all_pvals[idx]
 
             if not p0:
                 p0 = float(p)
@@ -443,9 +731,17 @@ def final_iteration(resdict, mass_diff, rt_diff, pept_prot, protsN, base_out_nam
                         for x in sortedlist_spc:
                             output.write('\t'.join((x[0], str(x[1]), str(prots_spc_copy[x[0]]), str(protsN[x[0]]))) + '\n')
 
-            best_prot = utils.keywithmaxval(prots_spc_basic)
+            # prots_spc_basic = dict()
+            all_pvals = utils.calc_sf_all(np.array(v_arr_small), n_arr_small, p)
+            # for idx, k in enumerate(names_arr_small):
+            #     prots_spc_basic[k] = all_pvals[idx]
 
-            best_score = prots_spc_basic[best_prot]
+            best_idx = int(np.argmax(all_pvals))
+            best_prot = names_arr_small[best_idx]
+            best_score = float(all_pvals[best_idx])
+            # best_prot = utils.keywithmaxval(prots_spc_basic)
+            # best_score = prots_spc_basic[best_prot]
+
             unstable_prots = set()
             if best_prot not in prots_spc_final:
                 prots_spc_final[best_prot] = best_score
@@ -470,6 +766,7 @@ def final_iteration(resdict, mass_diff, rt_diff, pept_prot, protsN, base_out_nam
 
             else:
 
+                prots_spc_basic = dict()
                 v_arr = np.array([prots_spc[k] for k in names_arr])
                 all_pvals = utils.calc_sf_all(v_arr, n_arr, p)
                 for idx, k in enumerate(names_arr):
@@ -482,11 +779,11 @@ def final_iteration(resdict, mass_diff, rt_diff, pept_prot, protsN, base_out_nam
                 break
             try:
                 prot_fdr = cnt_decoy_final / cnt_target_final
-                # prot_fdr = aux.fdr(prots_spc_final.items(), is_decoy=isdecoy)
             except:
                 prot_fdr = 100.0
             if prot_fdr >= 12.5 * fdr:
 
+                prots_spc_basic = dict()
                 v_arr = np.array([prots_spc[k] for k in names_arr])
                 all_pvals = utils.calc_sf_all(v_arr, n_arr, p)
                 for idx, k in enumerate(names_arr):
@@ -504,65 +801,77 @@ def final_iteration(resdict, mass_diff, rt_diff, pept_prot, protsN, base_out_nam
         for k in prots_spc_final:
             if k not in prots_spc_basic2:
                 prots_spc_basic2[k] = 0
-    prots_spc_final = dict()
 
-    if n == 0:
-        try:
-            n = cpu_count()
-        except NotImplementedError:
-            n = 1
 
-    if n == 1 or os.name == 'nt':
-        qin = []
-        qout = []
-        for mass_koef in range(10):
-            rtt_koef = mass_koef
-            qin.append((mass_koef, rtt_koef))
-        qout = worker(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_key, isdecoy, fdr, prots_spc_basic2, True)
 
-        for item, item2 in qout:
-            if item2:
-                prots_spc_copy = item2
-            for k in protsN:
-                if k not in prots_spc_final:
-                    prots_spc_final[k] = [item.get(k, 0.0), ]
-                else:
-                    prots_spc_final[k].append(item.get(k, 0.0))
 
-    else:
-        qin = Queue()
-        qout = Queue()
 
-        for mass_koef in range(10):
-            rtt_koef = mass_koef
-            qin.put((mass_koef, rtt_koef))
+    prots_spc_final = dict.fromkeys(protsN, 0)
 
-        for _ in range(n):
-            qin.put(None)
+    num_iters = 10
 
-        procs = []
-        for proc_num in range(n):
-            p = Process(target=worker, args=(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_key, isdecoy, fdr, prots_spc_basic2))
-            p.start()
-            procs.append(p)
+    # if n == 0:
+    #     try:
+    #         n = cpu_count()
+    #     except NotImplementedError:
+    #         n = 1
 
-        for _ in range(n):
-            for item, item2 in iter(qout.get, None):
-                if item2:
-                    prots_spc_copy = item2
-                for k in protsN:
-                    if k not in prots_spc_final:
-                        prots_spc_final[k] = [item.get(k, 0.0), ]
-                    else:
-                        prots_spc_final[k].append(item.get(k, 0.0))
+    # if n == 1 or os.name == 'nt':
+    qin = []
+    qout = []
+    for mass_koef in range(num_iters):
+        rtt_koef = mass_koef
+        qin.append((mass_koef, rtt_koef))
+    qout = worker(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_key, isdecoy, fdr, prots_spc_basic2, True)
 
-        for p in procs:
-            p.join()
+    for item, item2 in qout:
+        if item2:
+            prots_spc_copy = item2
+        for k, v in item.items():
+            prots_spc_final[k] += v 
+        # for k in protsN:
+        #     if k not in prots_spc_final:
+        #         prots_spc_final[k] = [item.get(k, 0.0), ]
+        #     else:
+        #         prots_spc_final[k].append(item.get(k, 0.0))
+
+    # else:
+    #     qin = Queue()
+    #     qout = Queue()
+
+    #     for mass_koef in range(num_iters):
+    #         rtt_koef = mass_koef
+    #         qin.put((mass_koef, rtt_koef))
+
+    #     for _ in range(n):
+    #         qin.put(None)
+
+    #     procs = []
+    #     for proc_num in range(n):
+    #         p = Process(target=worker, args=(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_key, isdecoy, fdr, prots_spc_basic2))
+    #         p.start()
+    #         procs.append(p)
+
+    #     for _ in range(n):
+    #         for item, item2 in iter(qout.get, None):
+    #             if item2:
+    #                 prots_spc_copy = item2
+    #             for k, v in item.items():
+    #                 prots_spc_final[k] += v 
+    #             # for k in protsN:
+    #             #     if k not in prots_spc_final:
+    #             #         prots_spc_final[k] = [item.get(k, 0.0), ]
+    #             #     else:
+    #             #         prots_spc_final[k].append(item.get(k, 0.0))
+
+    #     for p in procs:
+    #         p.join()
 
     for k in prots_spc_final.keys():
-        prots_spc_final[k] = np.mean(prots_spc_final[k])
+        prots_spc_final[k] = prots_spc_final[k] / num_iters#np.mean(prots_spc_final[k])
 
-    prots_spc = deepcopy(prots_spc_final)
+    # prots_spc = deepcopy(prots_spc_final)
+    prots_spc = prots_spc_final
     sortedlist_spc = sorted(prots_spc.items(), key=operator.itemgetter(1))[::-1]
     if output_all:
         with open(base_out_name + '_proteins_full.tsv', 'w') as output:
@@ -570,17 +879,32 @@ def final_iteration(resdict, mass_diff, rt_diff, pept_prot, protsN, base_out_nam
             for x in sortedlist_spc:
                 output.write('\t'.join((x[0], str(x[1]), str(prots_spc_copy[x[0]]), str(protsN[x[0]]), str(isdecoy(x)))) + '\n')
 
+    # checked = set()
+    # for k, v in list(prots_spc.items()):
+    #     if k not in checked:
+    #         if isdecoy_key(k):
+    #             if prots_spc.get(k.replace(prefix, ''), -1e6) > v:
+    #                 del prots_spc[k]
+    #                 checked.add(k.replace(prefix, ''))
+    #         else:
+    #             if prots_spc.get(prefix + k, -1e6) > v:
+    #                 del prots_spc[k]
+    #                 checked.add(prefix + k)
     checked = set()
+    prefix_len = len(prefix)
     for k, v in list(prots_spc.items()):
         if k not in checked:
             if isdecoy_key(k):
-                if prots_spc.get(k.replace(prefix, ''), -1e6) > v:
+                target_k = k[prefix_len:]# if k.startswith(prefix) else k.replace(prefix, '')
+                if prots_spc.get(target_k, -1e6) > v:
                     del prots_spc[k]
-                    checked.add(k.replace(prefix, ''))
+                    checked.add(target_k)
             else:
-                if prots_spc.get(prefix + k, -1e6) > v:
+                decoy_k = prefix + k
+                if prots_spc.get(decoy_k, -1e6) > v:
                     del prots_spc[k]
-                    checked.add(prefix + k)
+                    checked.add(decoy_k)
+
 
     filtered_prots = aux.filter(prots_spc.items(), fdr=fdr, key=escore, is_decoy=isdecoy, remove_decoy=True, formula=1, full_output=True, correction=1)
     if len(filtered_prots) < 1:
@@ -829,11 +1153,14 @@ def get_resdict(it, **kwargs):
         'iorig': [],
     }
 
+    local_aa_mass = kwargs['aa_mass']
+    term_mass = local_aa_mass.get('Nterm', 0.0) + local_aa_mass.get('Cterm', 0.0)
+    acc_l = kwargs['acc_l']
+    acc_r = kwargs['acc_r']
+
     for seqm in it:
         results = []
-        m = cmass.fast_mass(seqm, aa_mass=kwargs['aa_mass']) + kwargs['aa_mass'].get('Nterm', 0) + kwargs['aa_mass'].get('Cterm', 0)
-        acc_l = kwargs['acc_l']
-        acc_r = kwargs['acc_r']
+        m = cmass.fast_mass(seqm, aa_mass=local_aa_mass) + term_mass
         dm_l = acc_l * m / 1.0e6
         if acc_r == acc_l:
             dm_r = dm_l
@@ -852,9 +1179,61 @@ def get_resdict(it, **kwargs):
 
 
     for k in list(resdict.keys()):
-        resdict[k] = np.array(resdict[k])
+        if k != 'seqs':
+            resdict[k] = np.array(resdict[k])
+        else:
+            resdict[k] = np.array(resdict[k], dtype=object)
 
     return resdict
+
+# def get_resdict(it, **kwargs):
+#     local_aa_mass = kwargs['aa_mass']
+#     term_mass = local_aa_mass.get('Nterm', 0.0) + local_aa_mass.get('Cterm', 0.0)
+#     acc_l = kwargs['acc_l'] * 1e-6
+#     acc_r = kwargs['acc_r'] * 1e-6
+
+#     seqs = list(it.keys())
+#     if not seqs:
+#         return {'seqs': [], 'md': [], 'mods': [], 'iorig': []}
+
+#     masses = np.array(
+#         [cmass.fast_mass(s, aa_mass=local_aa_mass) + term_mass for s in seqs],
+#         dtype=np.float64
+#     )
+
+#     lower_bounds = masses * (1.0 - acc_l)
+#     upper_bounds = masses * (1.0 + acc_r)
+
+#     starts = np.searchsorted(nmasses, lower_bounds, side='left')
+#     ends = np.searchsorted(nmasses, upper_bounds, side='right')
+
+#     counts = ends - starts
+#     valid_idx = np.flatnonzero(counts)
+
+#     if len(valid_idx) == 0:
+#         return {'seqs': [], 'md': [], 'mods': [], 'iorig': []}
+
+#     res_seqs = []
+#     res_md = []
+#     res_iorig = []
+
+#     for idx in valid_idx:
+#         s = int(starts[idx])
+#         e = int(ends[idx])
+#         m = masses[idx]
+        
+#         md_chunk = ((m - nmasses[s:e]) / m * 1e6).tolist()
+        
+#         res_seqs.extend([seqs[idx]] * (e - s))
+#         res_md.extend(md_chunk)
+#         res_iorig.extend(range(s, e))
+
+#     return {
+#         'seqs': res_seqs,
+#         'md': res_md,
+#         'mods': [0] * len(res_seqs),
+#         'iorig': res_iorig,
+#     }
 
 
 
@@ -888,15 +1267,11 @@ def process_peptides(args):
         base_out_name = os.path.splitext(fname)[0]
 
     out_log = open(base_out_name + '_log.txt', 'w')
-    out_log.close()
-    out_log = open(base_out_name + '_log.txt', 'w')
     out_log.write('Filename: %s\n' % (fname, ))
     out_log.write('Used parameters: %s\n' % (args.items(), ))
 
     deeplc_path = args['deeplc']
     if deeplc_path:
-
-        import deeplc
 
         # from deeplc import DeepLC
         logging.getLogger('deeplc').setLevel(logging.ERROR)
@@ -958,22 +1333,31 @@ def process_peptides(args):
     isdecoy_key = lambda x: x.startswith(prefix)
     escore = lambda x: -x[1]
 
-    e_ind = resdict['mods'] == 0
-    resdict2 = filter_results(resdict, e_ind)
+    # e_ind = resdict['mods'] == 0
+    # resdict2 = filter_results(resdict, e_ind)
+
+    mods = resdict['mods']
+    if not np.any(mods):
+        resdict2 = resdict.copy()
+    else:
+        e_ind = np.flatnonzero(mods == 0)
+        resdict2 = filter_results(resdict, e_ind)
+
 
     if args['mc'] > 0:
         e_ind = resdict2['mc'] == 0
         resdict2 = filter_results(resdict2, e_ind)
+
 
     if args['ci'] == 0:
         best_isotopes_calibration = get_best_calibration_thresholds(args, resdict2, Is, pept_prot, protsN, isdecoy_key, prefix, escore, isdecoy)
     else:
         best_isotopes_calibration = args['ci']
 
+    logger.info('Intensity threshold selected for mass calibration = %d', best_isotopes_calibration)
+
     e_ind = np.array([Is[iorig] for iorig in resdict2['iorig']]) >= best_isotopes_calibration
     resdict3 = filter_results(resdict2, e_ind)
-
-    logger.info('Intensity threshold selected for mass calibration = %d', best_isotopes_calibration)
 
     p1 = set(resdict3['seqs'])
 
@@ -1000,16 +1384,19 @@ def process_peptides(args):
 
         logger.info('Running mass recalibration...')
 
-        df1 = pd.DataFrame()
-        df1['mass diff'] = resdict['md']
-        df1['mc'] = (resdict['mc'] if args['mc'] > 0 else 0)
-        df1['iorig'] = resdict['iorig']
-        df1['seqs'] = resdict['seqs']
-
-        df1['mods'] = resdict['mods']
-
-        df1['nIsotopes'] = [Isotopes[iorig] for iorig in df1['iorig'].values]
-        df1['nScans'] = [Scans[iorig] for iorig in df1['iorig'].values]
+        iorig = resdict['iorig']
+        df1 = pd.DataFrame({
+            'mass diff': resdict['md'],
+            # 'mc': resdict['mc'] if args['mc'] > 0 else 0,
+            'iorig': iorig,
+            'seqs': resdict['seqs'],
+            # 'mods': resdict['mods'],
+            # 'nIsotopes': Isotopes[iorig],
+            # 'nScans': Scans[iorig],
+            'Is': Is[iorig],
+        })
+        if args['mc'] > 0:
+            df1['mc'] = resdict['mc']
 
         true_seqs = set()
         true_prots = set(x[0] for x in filtered_prots)
@@ -1017,12 +1404,16 @@ def process_peptides(args):
             if any(protein in true_prots for protein in proteins):
                 true_seqs.add(pep)
 
-        df1['Is'] = [Is[iorig] for iorig in df1['iorig'].values]
+        # df1['top_peps'] = (df1['mc'] == 0) & (df1['seqs'].apply(lambda x: x in true_seqs) & (df1['Is'] >= best_isotopes_calibration))
+        # df1['top_peps'] = (df1['mc'] == 0) & (df1['seqs'].apply(lambda x: x in true_seqs) & (df1['Is'] >= best_isotopes_calibration) & (df1['Is'] == df1.groupby('seqs')['Is'].transform('max')))
+        if args['mc'] > 0:
+            initial_mask = (df1['mc'] == 0) & (df1['seqs'].isin(true_seqs)) & (df1['Is'] >= best_isotopes_calibration)
+        else:
+            initial_mask = (df1['seqs'].isin(true_seqs)) & (df1['Is'] >= best_isotopes_calibration)
 
-        df1['top_peps'] = (df1['mc'] == 0) & (df1['seqs'].apply(lambda x: x in true_seqs) & (df1['Is'] >= best_isotopes_calibration))
-        df1['top_peps'] = (df1['mc'] == 0) & (df1['seqs'].apply(lambda x: x in true_seqs) & (df1['Is'] >= best_isotopes_calibration) & (df1['Is'] == df1.groupby('seqs')['Is'].transform('max')))
-        # top_peps_index = df1[df1['top_peps']].sort_values(by='Is', ascending=False).drop_duplicates(subset='seqs').index
-        # df1_top_peps = df1[(df1['mc'] == 0) & (df1['seqs'].apply(lambda x: x in true_seqs) & (df1['Is'] >= best_isotopes_calibration))].sort_values(by='Is', ascending=False).drop_duplicates(subset='seqs').copy()
+        df1['top_peps'] = False
+        sub = df1.loc[initial_mask]
+        df1.loc[initial_mask, 'top_peps'] = (sub['Is'] == sub.groupby('seqs')['Is'].transform('max'))
 
         mass_calib_arg = args['mcalib']
 
@@ -1035,7 +1426,7 @@ def process_peptides(args):
 
 
             if mass_calib_arg == 2:
-                df1['im'] = imraw[df1['iorig'].values]#df1['iorig'].apply(lambda x: imraw[x])
+                df1['im'] = imraw[df1['iorig'].values]
             elif mass_calib_arg == 1:
                 df1['im'] = 0
 
@@ -1051,8 +1442,6 @@ def process_peptides(args):
                 for im_value in set(df1['im_qcut'].unique()):
                     idx1 = df1['im_qcut'] == im_value
                     df1.loc[idx1, 'qpreds'] = str(im_value) + pd.qcut(df1.loc[idx1, 'RT'], 5, labels=range(5)).astype(str)
-
-            # df1['qpreds'] = pd.qcut(df1['RT'], 10, labels=range(10))#.astype(int)
 
             cor_dict = df1[df1['top_peps']].groupby('qpreds')['mass diff'].median().to_dict()
 
@@ -1075,25 +1464,24 @@ def process_peptides(args):
 
                         cor_dict[lbl_cur] = best_val
 
-            df1['mass diff q median'] = df1['qpreds'].apply(lambda x: cor_dict[x])
+            df1['mass diff q median'] = df1['qpreds'].map(cor_dict)#df1['qpreds'].apply(lambda x: cor_dict[x])
             df1['mass diff corrected'] = df1['mass diff'] - df1['mass diff q median']
             median_tmp_shift = 0
 
         else:
             median_tmp_shift = 0
-            df1['qpreds'] = 0
-            df1['mass diff q median'] = 0
-            df1['mass diff corrected'] = df1['mass diff'] - median_tmp_shift
-
+            # df1['qpreds'] = 0
+            # df1['mass diff q median'] = 0
+            df1['mass diff corrected'] = df1['mass diff']# - median_tmp_shift
 
 
         if args['md_correction'] == 'Orbi':
-            logger.info('Using Orbi mass error correction. All errors are normalized to 600 m/z value...')
+            logger.debug('Using Orbi mass error correction. All errors are normalized to 600 m/z value...')
             df1['mzraw'] = mzraw[df1['iorig'].values]
             df1['mass diff corrected'] = df1['mass diff corrected'] / np.sqrt(df1['mzraw']) * np.sqrt(600)
         
         elif args['md_correction'] == 'Icr':
-            logger.info('Using Icr mass error correction. All errors are normalized to 600 m/z value...')
+            logger.debug('Using Icr mass error correction. All errors are normalized to 600 m/z value...')
             df1['mzraw'] = mzraw[df1['iorig'].values]
             df1['mass diff corrected'] = df1['mass diff corrected'] / df1['mzraw'] * 600
         else:
@@ -1144,116 +1532,159 @@ def process_peptides(args):
             resdict = filter_results(resdict, e_ind)
 
 
-        e_ind = resdict['mods'] == 0
-        resdict2 = filter_results(resdict, e_ind)
 
-        if args['mc'] > 0:
-            e_ind = resdict2['mc'] == 0
+        def get_arrays_for_RT_calibration(resdict, mass_shift, mass_sigma, pept_prot, protsN, isdecoy_key, prefix, escore, isdecoy, calib_path, args, resdictXXX=False):
+
+            if resdictXXX is not False:
+                e_all = abs(resdictXXX['md'] - mass_shift) / (mass_sigma)
+                e_ind = e_all <= 3.0
+                resdict2 = filter_results(resdictXXX, e_ind)
+            else:
+                e_all = abs(resdict['md'] - mass_shift) / (mass_sigma)
+                e_ind = e_all <= 3.0
+                resdict2 = filter_results(resdict, e_ind)
+
+            if args['mc'] > 0:
+                e_ind = resdict2['mc'] == 0
+                resdict2 = filter_results(resdict2, e_ind)
+
+            mods = resdict2['mods']
+            if np.any(mods):
+                e_ind = np.flatnonzero(mods == 0)
+                resdict2 = filter_results(resdict2, e_ind)
+
+
+            if args['ci'] == 0:
+                best_isotopes_calibration = get_best_calibration_thresholds(args, resdict2, Is, pept_prot, protsN, isdecoy_key, prefix, escore, isdecoy)
+            else:
+                best_isotopes_calibration = args['ci']
+            
+
+            e_ind = np.array([Is[iorig] for iorig in resdict2['iorig']]) >= best_isotopes_calibration
             resdict2 = filter_results(resdict2, e_ind)
 
+            logger.info('Intensity threshold selected for RT calibration = %d', best_isotopes_calibration)
+
+            p1 = set(resdict2['seqs'])
+
+
+            # Calculate basic protein scores including homologues
+            prots_spc, p = calc_protein_scores(p1, pept_prot, protsN, isdecoy_key, prefix, best_base_results=False, p=False)
+            # Calculate basic protein scores excluding homologues
+            prots_spc, p = calc_protein_scores(p1, pept_prot, protsN, isdecoy_key, prefix, best_base_results=prots_spc, p=p)
+
+            filtered_prots = aux.filter(prots_spc.items(), fdr=0.05, key=escore, is_decoy=isdecoy, remove_decoy=True, formula=1,
+                                        full_output=True)
+
+            identified_proteins = 0
+
+            for x in filtered_prots:
+                identified_proteins += 1
+            if resdictXXX is not False:
+                logger.info('Stage 1.5 search: identified proteins = %d', identified_proteins)
+            else:
+                logger.info('Stage 1 search: identified proteins = %d', identified_proteins)
+            if identified_proteins <= 25:
+                logger.info('Low number of identified proteins, using first 25 top scored proteins for calibration...')
+                filtered_prots = sorted(prots_spc.items(), key=lambda x: -x[1])[:25]
 
 
 
-        e_all = abs(resdict2['md'] - mass_shift) / (mass_sigma)
-        e_ind = e_all <= 3.0
-        resdict2 = filter_results(resdict2, e_ind)
-
-        if args['ci'] == 0:
-            best_isotopes_calibration = get_best_calibration_thresholds(args, resdict2, Is, pept_prot, protsN, isdecoy_key, prefix, escore, isdecoy)
-        else:
-            best_isotopes_calibration = args['ci']
-        
-
-        e_ind = np.array([Is[iorig] for iorig in resdict2['iorig']]) >= best_isotopes_calibration
-        resdict3 = filter_results(resdict2, e_ind)
-
-        logger.info('Intensity threshold selected for RT calibration = %d', best_isotopes_calibration)
-
-        p1 = set(resdict3['seqs'])
+            # Is_local = Is[resdict2['iorig']]
+            # e_ind = Is_local >= best_isotopes_calibration
+            # resdict2 = filter_results(resdict2, e_ind)
 
 
-        # Calculate basic protein scores including homologues
-        prots_spc, p = calc_protein_scores(p1, pept_prot, protsN, isdecoy_key, prefix, best_base_results=False, p=False)
-        # Calculate basic protein scores excluding homologues
-        prots_spc, p = calc_protein_scores(p1, pept_prot, protsN, isdecoy_key, prefix, best_base_results=prots_spc, p=p)
+            # if args['mc'] > 0:
+            #     e_ind = resdict2['mc'] == 0
+            #     resdict2 = filter_results(resdict2, e_ind)
 
-        filtered_prots = aux.filter(prots_spc.items(), fdr=0.05, key=escore, is_decoy=isdecoy, remove_decoy=True, formula=1,
-                                    full_output=True)
+            # mods = resdict2['mods']
+            # if np.any(mods):
+            #     e_ind = np.flatnonzero(mods == 0)
+            #     resdict2 = filter_results(resdict2, e_ind)
+            
+            if resdictXXX is not False:
+                e_all = abs(resdict['md'] - mass_shift) / (mass_sigma)
+                e_ind = e_all <= 3.0
+                resdict2 = filter_results(resdict, e_ind)
 
-        identified_proteins = 0
+                if args['mc'] > 0:
+                    e_ind = resdict2['mc'] == 0
+                    resdict2 = filter_results(resdict2, e_ind)
 
-        for x in filtered_prots:
-            identified_proteins += 1
-        logger.info('Stage 1 search: identified proteins = %d', identified_proteins)
-        if identified_proteins <= 25:
-            logger.info('Low number of identified proteins, using first 25 top scored proteins for calibration...')
-            filtered_prots = sorted(prots_spc.items(), key=lambda x: -x[1])[:25]
+                mods = resdict2['mods']
+                if np.any(mods):
+                    e_ind = np.flatnonzero(mods == 0)
+                    resdict2 = filter_results(resdict2, e_ind)
+            
 
+                e_ind = np.array([Is[iorig] for iorig in resdict2['iorig']]) >= best_isotopes_calibration
+                resdict2 = filter_results(resdict2, e_ind)
 
+            prot_rank = {x[0]: idx for idx, x in enumerate(filtered_prots)}
+            true_prots = set(prot_rank.keys())
+            pep_best_rank = {}
+            for pep in set(resdict2['seqs']):
+                ranks = [prot_rank[p] for p in pept_prot[pep] if p in true_prots]
+                if ranks:
+                    pep_best_rank[pep] = min(ranks)
+            e_ind = np.fromiter(
+                (s in pep_best_rank for s in resdict2['seqs']),
+                dtype=bool,
+                count=len(resdict2['seqs'])
+            )
+            resdict2_RT = filter_results(resdict2, e_ind)
 
-        e_ind = resdict['mods'] == 0
-        resdict2 = filter_results(resdict, e_ind)
+            true_md = np.abs((resdict2_RT['md'] - mass_shift) / mass_sigma)
+            resdict2_RT = filter_results(resdict2_RT, true_md <= 2)
 
-        if args['mc'] > 0:
-            e_ind = resdict2['mc'] == 0
-            resdict2 = filter_results(resdict2, e_ind)
+            true_ids = resdict2_RT['iorig']
+            true_seqs = resdict2_RT['seqs']
+            true_rt = rts[true_ids]
+            true_I = Is[true_ids]
 
-        e_ind = np.array([Is[iorig] for iorig in resdict2['iorig']]) >= best_isotopes_calibration
-        resdict2 = filter_results(resdict2, e_ind)
+            true_prot_rank = np.fromiter(
+                (pep_best_rank[s] for s in true_seqs),
+                dtype=int,
+                count=len(true_seqs)
+            )
 
-
-
-        pep_RT = set(resdict2['seqs'])
-        true_seqs = []
-        true_prots = set(x[0] for x in filtered_prots)
-        for pep, proteins in pept_prot.items():
-            if pep in pep_RT:
-                if any(protein in true_prots for protein in proteins):
-                    true_seqs.append(pep)
-        e_ind = np.isin(resdict2['seqs'], true_seqs)
-        resdict2_RT = filter_results(resdict2, e_ind)
-
-        true_md = np.abs((resdict2_RT['md'] - mass_shift) / (mass_sigma))
-        e_ind = true_md <= 2
-        resdict2_RT = filter_results(resdict2_RT, e_ind)
-
-        true_seqs = np.array(resdict2_RT['seqs'])
-        true_rt = np.array([rts[iorig] for iorig in resdict2_RT['iorig']])
-        true_I = np.array([Is[iorig] for iorig in resdict2_RT['iorig']])
-        true_ids = np.array(resdict2_RT['iorig'])
-
-
-        e_ind = np.argsort(-true_I)
-        true_seqs = true_seqs[e_ind]
-        true_rt = true_rt[e_ind]
-        true_I = true_I[e_ind]
-        true_ids = true_ids[e_ind]
+            e_ind = np.lexsort((-true_I, true_prot_rank))
 
 
 
-        true_seqs_unique = []
-        true_rt_unique = []
-        added_peps = set()
-        added_ids = set()
-        added_cnt = 0
-        for pepseq, peprt, pepid in zip(true_seqs, true_rt, true_ids):
-            if pepseq not in added_peps and pepid not in added_ids:
-                true_seqs_unique.append(pepseq)
-                true_rt_unique.append(peprt)
-                added_peps.add(pepseq)
-                added_ids.add(pepid)
-                added_cnt += 1
-            if added_cnt >= 2500:
-                break
-        true_seqs = np.array(true_seqs_unique)
-        true_rt = np.array(true_rt_unique)
-
-        true_seqs_full_for_calibration = set(true_seqs)
+            true_seqs = true_seqs[e_ind]
+            true_rt = true_rt[e_ind]
+            true_I = true_I[e_ind]
+            true_ids = true_ids[e_ind]
 
 
-        if args['use_rt']:
-            logger.info('Running RT prediction...')
 
+            true_seqs_unique = []
+            true_rt_unique = []
+            added_peps = set()
+            added_ids_local = set()
+            added_ids_map = dict()
+            added_cnt = 0
+            for pepseq, peprt, pepid in zip(true_seqs, true_rt, true_ids):
+                if pepseq not in added_peps and pepid not in added_ids_local:
+                    true_seqs_unique.append(pepseq)
+                    true_rt_unique.append(peprt)
+                    added_peps.add(pepseq)
+                    added_ids_local.add(pepid)
+                    added_ids_map[pepseq] = pepid
+                    added_cnt += 1
+                if added_cnt >= 2500:
+                    break
+            true_seqs = np.array(true_seqs_unique)
+            true_rt = np.array(true_rt_unique)
+
+
+
+
+
+            true_seqs_full_for_calibration = set(true_seqs)
 
 
             per_ind = np.random.RandomState(seed=SEED).permutation(len(true_seqs))
@@ -1277,19 +1708,20 @@ def process_peptides(args):
                 true_rt = df1['RT exp'].values
 
                 ll = len(true_seqs)
-                true_seqs2 = true_seqs[int(ll/2):]
-                true_rt2 = true_rt[int(ll/2):]
-                true_seqs = true_seqs[:int(ll/2)]
-                true_rt = true_rt[:int(ll/2)]
+                lll = int(ll/2)
+                true_seqs2 = true_seqs[lll:]
+                true_rt2 = true_rt[lll:]
+                true_seqs = true_seqs[:lll]
+                true_rt = true_rt[:lll]
 
             else:
 
                 ll = len(true_seqs)
-
-                true_seqs2 = true_seqs[int(ll/2):]
-                true_rt2 = true_rt[int(ll/2):]
-                true_seqs = true_seqs[:int(ll/2)]
-                true_rt = true_rt[:int(ll/2)]
+                lll = int(ll/2)
+                true_seqs2 = true_seqs[lll:]
+                true_rt2 = true_rt[lll:]
+                true_seqs = true_seqs[:lll]
+                true_rt = true_rt[:lll]
 
             ns = true_seqs
             nr = true_rt
@@ -1297,7 +1729,17 @@ def process_peptides(args):
             nr2 = true_rt2
 
 
-            logger.info('First-stage peptides used for RT prediction: %d', len(true_seqs))
+            return ns, nr, ns2, nr2, true_seqs_full_for_calibration, added_ids_map
+
+        ns, nr, ns2, nr2, true_seqs_full_for_calibration, added_ids_map = get_arrays_for_RT_calibration(resdict, mass_shift, mass_sigma, pept_prot, protsN, isdecoy_key, prefix, escore, isdecoy, calib_path, args, resdictXXX=False)
+
+        if args['use_rt']:
+            logger.info('Running RT prediction...')
+
+
+
+
+            logger.info('First-stage peptides used for RT prediction: %d', len(ns))
 
             RC = achrom.get_RCs_vary_lcp(ns2, nr2, metric='mae')
             nr2_pred = np.array([achrom.calculate_RT(s, RC) for s in ns2])
@@ -1308,337 +1750,96 @@ def process_peptides(args):
             XRT_shift, XRT_sigma, covvalue = calibrate_RT_gaus_full(rt_diff_tmp, zero_shift=False)
 
 
-            logger.info('First-stage calibrated RT shift: %.3f min', XRT_shift)
+            logger.debug('First-stage calibrated RT shift: %.3f min', XRT_shift)
             logger.info('First-stage calibrated RT sigma: %.3f min', XRT_sigma)
 
             RT_sigma = XRT_sigma
+            RT_sigma_achrom = RT_sigma
+            RT_shift_achrom = XRT_shift
         else:
             RT_sigma = max(rts) / 50
+            RT_shift_achrom = XRT_shift
 
     else:
         logger.info('No matches found')
         return -1
 
 
+    unique_seqs, inverse_idx = np.unique(resdict['seqs'], return_inverse=True)
 
+    lut = np.zeros(256, dtype=np.float64)
+    for k, v in RC['aa'].items():
+        if len(k) == 1:
+            lut[ord(k)] = v
+    n = len(unique_seqs)
+    lengths = np.fromiter((len(s) for s in unique_seqs), dtype=np.float64, count=n)
+    unique_rts = np.fromiter(
+        (lut[np.frombuffer(s.encode('ascii'), dtype=np.uint8)].sum() for s in unique_seqs),
+        dtype=np.float64,
+        count=n
+    )
+    lcp = RC.get('lcp', 0.0)
+    if lcp != 0.0:
+        unique_rts *= (1.0 + lcp * np.log(lengths))
+    unique_rts += RC.get('const', 0.0)
+
+    rt_achrom_diff = unique_rts[inverse_idx] - rts[resdict['iorig']]
+    idx = np.abs(rt_achrom_diff - RT_shift_achrom) <= 3 * RT_sigma_achrom
+    resdictXXX = filter_results(resdict, idx)
+    ns, nr, ns2, nr2, true_seqs_full_for_calibration, added_ids_map = get_arrays_for_RT_calibration(resdict, mass_shift, mass_sigma, pept_prot, protsN, isdecoy_key, prefix, escore, isdecoy, calib_path, args, resdictXXX=resdictXXX)
 
 
     if args['use_rt']:
         if args['ts']:
 
-
-            # if args['es']:
-            #     logger.info('Use extra Stage 2 search...')
-
-            #     qin = list(set(resdict['seqs']))
-            #     qout = []
-            #     pepdict = worker_RT(qin, qout, 0, 1, RC, False, False, True)
-
-            #     rt_pred = np.array([pepdict[s] for s in resdict['seqs']])
-            #     rt_diff = np.array([rts[iorig] for iorig in resdict['iorig']]) - rt_pred - XRT_shift
-            #     e_all = (rt_diff) ** 2 / (RT_sigma ** 2)
-            #     r = 9.0
-            #     e_ind = e_all <= r
-            #     resdict = filter_results(resdict, e_ind)
-
-
-
-
-            #     e_ind = np.array([Isotopes[iorig] for iorig in resdict['iorig']]) >= min_isotopes_calibration
-            #     resdict2 = filter_results(resdict, e_ind)
-
-
-            #     e_ind = np.array([Scans[iorig] for iorig in resdict2['iorig']]) >= min_scans_calibration
-            #     resdict2 = filter_results(resdict2, e_ind)
-
-            #     e_ind = resdict2['mods'] == 0
-            #     resdict2 = filter_results(resdict2, e_ind)
-
-
-            #     if args['mc'] > 0:
-            #         e_ind = resdict2['mc'] == 0
-            #         resdict2 = filter_results(resdict2, e_ind)
-
-            #     p1 = set(resdict2['seqs'])
-
-
-            #     # Calculate basic protein scores including homologues
-            #     prots_spc, p = calc_protein_scores(p1, pept_prot, protsN, isdecoy_key, prefix, best_base_results=False, p=False)
-            #     # Calculate basic protein scores excluding homologues
-            #     prots_spc, p = calc_protein_scores(p1, pept_prot, protsN, isdecoy_key, prefix, best_base_results=prots_spc, p=p)
-
-
-
-
-
-            #     filtered_prots = aux.filter(prots_spc.items(), fdr=0.05, key=escore, is_decoy=isdecoy, remove_decoy=True, formula=1,
-            #                                 full_output=True)
-
-            #     identified_proteins = 0
-
-            #     for x in filtered_prots:
-            #         identified_proteins += 1
-            #     logger.info('Stage 2 search: identified proteins = %d', identified_proteins)
-            #     if identified_proteins <= 25:
-            #         logger.info('Low number of identified proteins, using first 25 top scored proteins for calibration...')
-            #         filtered_prots = sorted(prots_spc.items(), key=lambda x: -x[1])[:25]
-
-
-
-
-
-
-
-            #     e_ind = np.array([Isotopes[iorig] for iorig in resdict['iorig']]) >= 1
-            #     resdict2 = filter_results(resdict, e_ind)
-
-            #     e_ind = resdict2['mods'] == 0
-            #     resdict2 = filter_results(resdict2, e_ind)
-
-            #     if args['mc'] > 0:
-            #         e_ind = resdict2['mc'] == 0
-            #         resdict2 = filter_results(resdict2, e_ind)
-
-
-            #     true_seqs = []
-            #     true_rt = []
-            #     true_isotopes = []
-            #     true_prots = set(x[0] for x in filtered_prots)
-            #     for pep, proteins in pept_prot.items():
-            #         if any(protein in true_prots for protein in proteins):
-            #             true_seqs.append(pep)
-            #     e_ind = np.in1d(resdict2['seqs'], true_seqs)
-
-
-            #     true_seqs = resdict2['seqs'][e_ind]
-
-            #     true_rt.extend(np.array([rts[iorig] for iorig in resdict2['iorig']])[e_ind])
-            #     true_rt = np.array(true_rt)
-            #     true_isotopes.extend(np.array([Isotopes[iorig] for iorig in resdict2['iorig']])[e_ind])
-            #     true_isotopes = np.array(true_isotopes)
-
-            #     e_all = abs(resdict2['md'][e_ind] - mass_shift) / (mass_sigma)
-            #     zs_all_tmp = e_all ** 2
-
-            #     zs_all_tmp += (true_isotopes.max() - true_isotopes) * 100
-
-            #     e_ind = np.argsort(zs_all_tmp)
-            #     true_seqs = true_seqs[e_ind]
-            #     true_rt = true_rt[e_ind]
-
-            #     idx_limit = len(true_seqs)
-            #     cnt_pep = len(set(true_seqs))
-            #     while cnt_pep > 2500:
-            #         idx_limit -= 1
-            #         cnt_pep = len(set(true_seqs[:idx_limit]))
-            #     true_seqs = true_seqs[:idx_limit]
-            #     true_rt = true_rt[:idx_limit]
-
-            #     per_ind = np.random.RandomState(seed=SEED).permutation(len(true_seqs))
-            #     true_seqs = true_seqs[per_ind]
-            #     true_rt = true_rt[per_ind]
-
-            #     best_seq = defaultdict(list)
-            #     newseqs = []
-            #     newRTs = []
-            #     for seq, RT in zip(true_seqs, true_rt):
-            #         best_seq[seq].append(RT)
-            #     for k, v in best_seq.items():
-            #         newseqs.append(k)
-            #         newRTs.append(np.median(v))
-            #     true_seqs = np.array(newseqs)
-            #     true_rt = np.array(newRTs)
-
-            #     if calib_path:
-            #         df1 = pd.read_csv(calib_path, sep='\t')
-            #         true_seqs = df1['peptide'].values
-            #         true_rt = df1['RT exp'].values
-
-            #         ll = len(true_seqs)
-            #         true_seqs2 = true_seqs[int(ll/2):]
-            #         true_rt2 = true_rt[int(ll/2):]
-            #         true_seqs = true_seqs[:int(ll/2)]
-            #         true_rt = true_rt[:int(ll/2)]
-
-            #     else:
-
-            #         ll = len(true_seqs)
-
-            #         true_seqs2 = true_seqs[int(ll/2):]
-            #         true_rt2 = true_rt[int(ll/2):]
-            #         true_seqs = true_seqs[:int(ll/2)]
-            #         true_rt = true_rt[:int(ll/2)]
-
-            #     ns = true_seqs
-            #     nr = true_rt
-            #     ns2 = true_seqs2
-            #     nr2 = true_rt2
-
-
-
-
-            # else:
             ns = np.array(ns)
             nr = np.array(nr)
-            idx = np.abs((rt_diff_tmp) - XRT_shift) <= 3 * XRT_sigma
-            ns = ns[idx]
-            nr = nr[idx]
+            # idx = np.abs((rt_diff_tmp) - XRT_shift) <= 3 * XRT_sigma
+            # ns = ns[idx]
+            # nr = nr[idx]
 
-            rt_diff_tmp2 = nr2_pred - nr2
+            # rt_diff_tmp2 = nr2_pred - nr2
             ns2 = np.array(ns2)
             nr2 = np.array(nr2)
-            idx = np.abs((rt_diff_tmp2) - XRT_shift) <= 3 * XRT_sigma
-            ns2 = ns2[idx]
-            nr2 = nr2[idx]
+            # idx = np.abs((rt_diff_tmp2) - XRT_shift) <= 3 * XRT_sigma
+            # ns2 = ns2[idx]
+            # nr2 = nr2[idx]
+
+            added_ids = set()
+            for pepseq in ns:
+                added_ids.add(added_ids_map[pepseq])
+
+            false_seqs = []
+            false_ids = []
+            for false_seq, false_id in zip(resdict2['seqs'], resdict2['iorig']):
+                if false_id in added_ids:
+                    false_seqs.append(false_seq)
+                    false_ids.append(false_id)
+            false_seqs = np.array(false_seqs)
+            false_ids = np.array(false_ids)
+            false_rts = np.array([rts[iorig] for iorig in false_ids])
 
             logger.info('Second-stage peptides used for RT prediction: %d', len(ns))
 
-            if deeplc_path:
+            ns2 = np.array(ns2)
+            nr2 = np.array(nr2)
+            idx_for_sort = np.argsort(nr2)
+            nr2 = nr2[idx_for_sort]
+            ns2 = ns2[idx_for_sort]
 
 
-                ns2 = np.array(ns2)
-                nr2 = np.array(nr2)
-                idx_for_sort = np.argsort(nr2)
-                nr2 = nr2[idx_for_sort]
-                ns2 = ns2[idx_for_sort]
-
-
-                ns = np.array(ns)
-                nr = np.array(nr)
-                idx_for_sort = np.argsort(nr)
-                nr = nr[idx_for_sort]
-                ns = ns[idx_for_sort]
-
-                import psm_utils
-                nsx2 = [utils.mods_for_deepLC4(seq, aa_to_psi) for seq in ns2]
-                nsx = [utils.mods_for_deepLC4(seq, aa_to_psi) for seq in ns]
-
-                psm_list_tmp = []
-                for idx, (pepseq, peprt) in enumerate(zip(nsx2, nr2)):
-                    psm_list_tmp.append(psm_utils.PSM(peptidoform=pepseq, spectrum_id=idx+1, retention_time=peprt))
-                psms_list_calib = psm_utils.PSMList(psm_list=psm_list_tmp)
-
-                psm_list_tmp = []
-                for idx, (pepseq, peprt) in enumerate(zip(nsx, nr)):
-                    psm_list_tmp.append(psm_utils.PSM(peptidoform=pepseq, spectrum_id=idx+1, retention_time=peprt))
-                psms_list_check = psm_utils.PSMList(psm_list=psm_list_tmp)
-
-
-                preds_all_calib = deeplc.predict(psms_list_calib, return_matrix=True)
-                preds_all_check = deeplc.predict(psms_list_check, return_matrix=True)
-
-                # dlc = DeepLC(verbose=False, batch_num=args['deeplc_batch_num'], path_model=path_model, write_library=write_library, use_library=path_to_lib, pygam_calibration=False)
-
-
-                df_for_check = pd.DataFrame({
-                    'seq': ns,
-                    # 'modifications': [utils.mods_for_deepLC(seq, aa_to_psi) for seq in ns],
-                    'tr': nr,
-                })
-
-
-                rt_min_clip = min(nr2)
-                rt_max_clip = max(nr2)
-
-                XRT_sigma_best = 1e6
-                best_calib = None
-
-                if args['deeplc_model'] >= 0:
-                    check_range = [args['deeplc_model'], ]
-                else:
-                    check_range = range(len(preds_all_calib[0]))
-
-
-                for model_idx in check_range:
-                    preds2_calib = preds_all_calib[:, model_idx]
-                    preds2_check = preds_all_check[:, model_idx]
-
-                    calibrate_dict = utils.calibrate_preds_func_for_sorted(measured_tr=nr2, predicted_tr=preds2_calib, split_cal=50)
-                    preds3 = utils.calibration_core2(preds2_check, calibrate_dict)
-                    preds3 = preds3.clip(rt_min_clip, rt_max_clip)
-                    
-                    rt_diff_tmp = preds3 - nr
-                    try:
-                    # if 1:
-                        opt_bin_val = opt_bin(rt_diff_tmp)
-                        XRT_shift, XRT_sigma, covvalue = calibrate_RT_gaus(opt_bin_val, -min(rt_diff_tmp), max(rt_diff_tmp), rt_diff_tmp, zero_shift=False)
-
-                        if XRT_sigma < XRT_sigma_best and abs(XRT_shift) <= XRT_sigma:
+            ns = np.array(ns)
+            nr = np.array(nr)
+            idx_for_sort = np.argsort(nr)
+            nr = nr[idx_for_sort]
+            ns = ns[idx_for_sort]
+            trans_table = str.maketrans({aa: f"{aa}[{psi}]" for aa, psi in aa_to_psi.items()})
 
 
 
-                            calibrate_dict_back = utils.calibrate_preds_func_for_sorted(measured_tr=nr, predicted_tr=preds2_check, split_cal=50)
-                            preds3_back = utils.calibration_core2(preds2_calib, calibrate_dict_back)
-                            preds3_back = preds3_back.clip(rt_min_clip, rt_max_clip)
-                            
-                            rt_diff_tmp_back = preds3_back - nr2
-                            # XRT_shift_back, XRT_sigma_back, covvalue_back = calibrate_RT_gaus_full(rt_diff_tmp_back, zero_shift=True)
-                            opt_bin_val = opt_bin(rt_diff_tmp_back)
-                            XRT_shift_back, XRT_sigma_back, covvalue_back = calibrate_RT_gaus(opt_bin_val, -min(rt_diff_tmp_back), max(rt_diff_tmp_back), rt_diff_tmp_back, zero_shift=False)
-
-                            if max(XRT_sigma, XRT_sigma_back) < XRT_sigma_best:
-
-                                best_calib = (calibrate_dict, rt_min_clip, rt_max_clip, model_idx)
-                                # XRT_sigma_best = XRT_sigma
-                                XRT_sigma_best = max(XRT_sigma, XRT_sigma_back)
-                                # print(model_idx, XRT_shift, XRT_sigma)
-                                logger.info('DeepLC model #%d, worst of two RT std estimations: %.2f min', model_idx, max(XRT_sigma, XRT_sigma_back))
-                                # logger.info('DeepLC model #%d, RT shift: %.2f, RT std: %.2f min', model_idx, XRT_shift, XRT_sigma)
-                                # print(coverage)
-                                # logger.info('DeepLC model #%d, Back preds, RT shift: %.2f, RT std: %.2f min', model_idx, XRT_shift_back, XRT_sigma_back)
-                    except:
-                    # else:
-                        pass
-
-
-                    # if model_idx >= 25:
-                    #     break
-
+            XRT_shift, XRT_sigma, covvalue, rt_min_clip, rt_max_clip, rt_cor_dict, best_calib = get_best_model(deeplc_path, trans_table, ns, nr, ns2, nr2, false_seqs, true_seqs_full_for_calibration, false_ids, false_rts, args)
+            if best_calib:
                 calibrate_dict, rt_min_clip, rt_max_clip, model_idx = best_calib
-                preds2_check = np.array([preds_current[model_idx] for preds_current in preds_all_check])
-                preds3 = utils.calibration_core2(preds2_check, calibrate_dict)
-                preds3 = preds3.clip(rt_min_clip, rt_max_clip)
-
-                df_for_check['pr'] = preds3
-
-                rt_diff_tmp = df_for_check['pr'] - df_for_check['tr']
-
-
-                if args['rd_correction'] == 1:
-                    df_for_check['rt_diff_tmp'] = df_for_check['pr'] - df_for_check['tr']
-                    df_for_check['plen'] = df_for_check['seq'].apply(lambda x: len(x))
-                    rt_cor_dict = df_for_check.groupby('plen')['rt_diff_tmp'].median().to_dict()
-
-                    min_key_cor = min(list(rt_cor_dict.keys()))
-                    max_key_cor = max(list(rt_cor_dict.keys()))
-
-                    for plen in range(args['lmin'], args['lmax']+1):
-                        if plen not in rt_cor_dict:
-                            if plen < min_key_cor:
-                                rt_cor_dict[plen] = rt_cor_dict[min_key_cor]
-                            elif plen > max_key_cor:
-                                rt_cor_dict[plen] = rt_cor_dict[max_key_cor]
-                            else:
-                                logger.info('???')
-
-                    rt_diff_tmp = df_for_check.apply(lambda x: x['rt_diff_tmp'] - rt_cor_dict[x['plen']], axis=1)
-                # XRT_shift, XRT_sigma, covvalue = calibrate_RT_gaus_full(rt_diff_tmp, zero_shift=True)
-                opt_bin_val = opt_bin(rt_diff_tmp)
-                XRT_shift, XRT_sigma, covvalue = calibrate_RT_gaus(opt_bin_val, -min(rt_diff_tmp), max(rt_diff_tmp), rt_diff_tmp, zero_shift=False)
-
-            else:
-
-                RC = achrom.get_RCs_vary_lcp(ns, nr, metric='mae')
-                RT_pred = np.array([achrom.calculate_RT(s, RC) for s in ns])
-
-                rt_diff_tmp = RT_pred - nr
-
-                rt_min_clip = min(nr)
-                rt_max_clip = max(nr)
-
-                XRT_shift, XRT_sigma, covvalue = calibrate_RT_gaus_full(rt_diff_tmp, zero_shift=False)
-
-
 
             RT_sigma = XRT_sigma
 
@@ -1651,6 +1852,36 @@ def process_peptides(args):
         if args['deeplc']:
             out_log.write('Used DeepLC model: %d\n' % (model_idx, ))
 
+
+            # logger.info('Calculating RT achrom to reduce the DeepLC predictions')
+            # print(len(resdict['seqs']))
+
+            # unique_seqs, inverse_idx = np.unique(resdict['seqs'], return_inverse=True)
+
+            # lut = np.zeros(256, dtype=np.float64)
+            # for k, v in RC['aa'].items():
+            #     if len(k) == 1:
+            #         lut[ord(k)] = v
+            # n = len(unique_seqs)
+            # lengths = np.fromiter((len(s) for s in unique_seqs), dtype=np.float64, count=n)
+            # unique_rts = np.fromiter(
+            #     (lut[np.frombuffer(s.encode('ascii'), dtype=np.uint8)].sum() for s in unique_seqs),
+            #     dtype=np.float64,
+            #     count=n
+            # )
+            # lcp = RC.get('lcp', 0.0)
+            # if lcp != 0.0:
+            #     unique_rts *= (1.0 + lcp * np.log(lengths))
+            # unique_rts += RC.get('const', 0.0)
+
+            # rt_achrom_diff = unique_rts[inverse_idx] - rts[resdict['iorig']]
+            # idx = np.abs(rt_achrom_diff - RT_shift_achrom) <= 3 * RT_sigma_achrom
+            # resdict = filter_results(resdict, idx)
+
+            # print(len(resdict['seqs']))
+
+
+            # logger.info('RT achrom finished')
 
         p1 = set(resdict['seqs'])
 
@@ -1676,18 +1907,31 @@ def process_peptides(args):
 
             df_for_check = pd.DataFrame({
                 'seq': seqs_batch,
-                'modifications': [utils.mods_for_deepLC(seq, aa_to_psi) for seq in seqs_batch],
+                # 'modifications': [utils.mods_for_deepLC(seq, aa_to_psi) for seq in seqs_batch],
             })
 
 
-            nsx = [utils.mods_for_deepLC4(seq, aa_to_psi) for seq in seqs_batch]
+            nsx = [utils.mods_for_deepLC4(seq, trans_table) for seq in seqs_batch]
+            # nsx = [utils.mods_for_deepLC4(seq, aa_to_psi) for seq in seqs_batch]
 
             psm_list_tmp = []
             for idx, pepseq in enumerate(nsx):
                 psm_list_tmp.append(psm_utils.PSM(peptidoform=pepseq, spectrum_id=idx+1, retention_time=0))
             psms_list_check = psm_utils.PSMList(psm_list=psm_list_tmp)
 
+
+            # from psm_utils import PSM, PSMList, Peptidoform
+            # psms_list_check = PSMList(
+            #     psm_list=[
+            #         PSM.model_construct(peptidoform=Peptidoform(pepseq))
+            #         for pepseq in nsx
+            #     ]
+            # )
+
+
+
             preds_all_check = deeplc.predict(psms_list_check, return_matrix=True)
+
             calibrate_dict, rt_min_clip, rt_max_clip, model_idx = best_calib
             preds2_check = preds_all_check[:, model_idx]
             preds3 = utils.calibration_core2(preds2_check, calibrate_dict)
@@ -1702,11 +1946,14 @@ def process_peptides(args):
                 df_for_check['pr'] = df_for_check.apply(lambda x: x['pr'] - rt_cor_dict[x['plen']], axis=1)
 
 
-            pepdict_batch = df_for_check.set_index('seq')['pr'].to_dict()
+            # pepdict_batch = df_for_check.set_index('seq')['pr'].to_dict()
 
 
 
-            pepdict.update(pepdict_batch)
+            # pepdict.update(pepdict_batch)
+
+            pepdict.update(zip(df_for_check['seq'].to_numpy(), df_for_check['pr'].to_numpy()))
+
 
 
         else:
@@ -1716,19 +1963,24 @@ def process_peptides(args):
             qout = []
             pepdict = worker_RT(qin, qout, 0, 1, RC, False, False, True)
 
-        rt_pred = np.array([pepdict[s] for s in resdict['seqs']])
+        # rt_pred = np.array([pepdict[s] for s in resdict['seqs']])
+        seqs = resdict['seqs']
+        rt_pred = np.fromiter(map(pepdict.__getitem__, seqs), dtype=np.float64, count=len(seqs))
 
         logger.info('RT range for detected peptides: %.2f - %.2f', rt_min_clip, rt_max_clip)
         rt_pred = rt_pred.clip(rt_min_clip, rt_max_clip)
 
 
-
         # rt_diff = np.array([rts[iorig] for iorig in resdict['iorig']]) - rt_pred
-        rt_diff = rt_pred - np.array([rts[iorig] for iorig in resdict['iorig']]) - XRT_shift
+        # rt_diff = rt_pred - np.array([rts[iorig] for iorig in resdict['iorig']]) - XRT_shift
+        rt_diff = rt_pred - rts[resdict['iorig']] - XRT_shift
         # rt_diff = resdict['rt'] - rt_pred
-        e_all = (rt_diff) ** 2 / (RT_sigma ** 2)
-        r = 9.0
-        e_ind = e_all <= r
+
+        # e_all = (rt_diff) ** 2 / (RT_sigma ** 2)
+        # r = 9.0
+        # e_ind = e_all <= r
+
+        e_ind = np.abs(rt_diff / RT_sigma) <= 3.0
 
         resdict = filter_results(resdict, e_ind)
         rt_diff = rt_diff[e_ind]
@@ -1745,10 +1997,6 @@ def process_peptides(args):
 
     else:
         rt_diff = np.zeros(len(resdict['iorig']))
-
-
-
-
 
     # def score_sulfur2(x):
     #     if x['Isotopes'] <= 2:
@@ -1774,7 +2022,7 @@ def process_peptides(args):
     #     e_ind2 = (sulfur_array.clip(0, 1) == c_MC_array.clip(0, 1))
     #     e_ind = np.logical_or.reduce([e_ind1, e_ind2])
     #     resdict = filter_results(resdict, e_ind)
-    #     rt_diff = rt_diff[e_ind]
+    #     rt_diff = rt_diff[e_ind]model_idx
     #     if args['use_rt']:
     #         rt_pred = rt_pred[e_ind]
     #     print('???', len(resdict['iorig']))
@@ -2064,6 +2312,7 @@ def process_peptides(args):
 
     df1['rt_diff_abs'] = df1['rt_diff'].abs()
     df1['rt_diff_abs_pdiff'] = df1['rt_diff_abs'] - df1.groupby('ids')['rt_diff_abs'].transform('median')
+    df1['rt_diff_abs_prank'] = df1.groupby('ids')['rt_diff_abs'].transform('rank')
     df1['rt_diff_abs_pnorm'] = df1['rt_diff_abs'] / (df1.groupby('ids')['rt_diff_abs'].transform('sum') + 1e-2)
 
     df1['mass_diff_abs'] = df1['mass_diff'].abs()
@@ -2147,63 +2396,63 @@ def process_peptides(args):
             #     n = 1
 
 
-            if n == 1 or os.name == 'nt':
-                qin = []
-                qout = []
+            # if n == 1 or os.name == 'nt':
+            qin = []
+            qout = []
 
 
-                for df_index, seqm, m_theor, mz, rt in zip(df1_small.index.values, df1_small['peptide'].values, df1_small['m_theor'].values, df1_small['mzraw'].values, df1_small['rt'].values):
+            for df_index, seqm, m_theor, mz, rt in zip(df1_small.index.values, df1_small['peptide'].values, df1_small['m_theor'].values, df1_small['mzraw'].values, df1_small['rt'].values):
 
-                    qin.append((df_index, seqm, m_theor, mz, rt))
+                qin.append((df_index, seqm, m_theor, mz, rt))
 
-                qout = worker_for_msms(qin, qout, msms_rt_sorted, all_msms_int, iso_down_int, iso_up_int, iso_down, iso_up, shift, True, calibrate_fragments)
+            qout = worker_for_msms(qin, qout, msms_rt_sorted, all_msms_int, iso_down_int, iso_up_int, iso_down, iso_up, shift, True, calibrate_fragments)
 
-                for index_out_local, hyperscore_out_local, hyperscore3_out_local, rt_shift_out_local, pep_count_msms_out_local, match_out_local, i_matched_out_local, fragments_ppm_out_local, iar_out_local, s_id_out_local in qout:
-                    index_out.extend(index_out_local)
-                    hyperscore_out.extend(hyperscore_out_local)
-                    hyperscore3_out.extend(hyperscore3_out_local)
-                    rt_shift_out.extend(rt_shift_out_local)
-                    pep_count_msms_out.extend(pep_count_msms_out_local)
-                    match_out.extend(match_out_local)
-                    i_matched_out.extend(i_matched_out_local)
-                    fragments_ppm_out.extend(fragments_ppm_out_local)
-                    iar_out.extend(iar_out_local)
-                    s_id_out.extend(s_id_out_local)
+            for index_out_local, hyperscore_out_local, hyperscore3_out_local, rt_shift_out_local, pep_count_msms_out_local, match_out_local, i_matched_out_local, fragments_ppm_out_local, iar_out_local, s_id_out_local in qout:
+                index_out.extend(index_out_local)
+                hyperscore_out.extend(hyperscore_out_local)
+                hyperscore3_out.extend(hyperscore3_out_local)
+                rt_shift_out.extend(rt_shift_out_local)
+                pep_count_msms_out.extend(pep_count_msms_out_local)
+                match_out.extend(match_out_local)
+                i_matched_out.extend(i_matched_out_local)
+                fragments_ppm_out.extend(fragments_ppm_out_local)
+                iar_out.extend(iar_out_local)
+                s_id_out.extend(s_id_out_local)
 
-            else:
-                qin = Queue()
-                qout = Queue()
+            # else:
+            #     qin = Queue()
+            #     qout = Queue()
 
-                for df_index, seqm, m_theor, mz, rt in zip(df1_small.index.values, df1_small['peptide'].values, df1_small['m_theor'].values, df1_small['mzraw'].values, df1_small['rt'].values):
+            #     for df_index, seqm, m_theor, mz, rt in zip(df1_small.index.values, df1_small['peptide'].values, df1_small['m_theor'].values, df1_small['mzraw'].values, df1_small['rt'].values):
 
-                    qin.put((df_index, seqm, m_theor, mz, rt))
+            #         qin.put((df_index, seqm, m_theor, mz, rt))
 
-                for _ in range(n):
-                    qin.put(None)
+            #     for _ in range(n):
+            #         qin.put(None)
 
-                procs = []
-                for proc_num in range(n):
-                    p = Process(target=worker_for_msms, args=(qin, qout, msms_rt_sorted, all_msms_int, iso_down_int, iso_up_int, iso_down, iso_up, shift, False, calibrate_fragments))
-                    p.start()
-                    procs.append(p)
+            #     procs = []
+            #     for proc_num in range(n):
+            #         p = Process(target=worker_for_msms, args=(qin, qout, msms_rt_sorted, all_msms_int, iso_down_int, iso_up_int, iso_down, iso_up, shift, False, calibrate_fragments))
+            #         p.start()
+            #         procs.append(p)
 
-                for _ in range(n):
-                    for item in iter(qout.get, None):
+            #     for _ in range(n):
+            #         for item in iter(qout.get, None):
 
-                        index_out_local, hyperscore_out_local, hyperscore3_out_local, rt_shift_out_local, pep_count_msms_out_local, match_out_local, i_matched_out_local, fragments_ppm_out_local, iar_out_local, s_id_out_local = item
-                        index_out.extend(index_out_local)
-                        hyperscore_out.extend(hyperscore_out_local)
-                        hyperscore3_out.extend(hyperscore3_out_local)
-                        rt_shift_out.extend(rt_shift_out_local)
-                        pep_count_msms_out.extend(pep_count_msms_out_local)
-                        match_out.extend(match_out_local)
-                        i_matched_out.extend(i_matched_out_local)
-                        fragments_ppm_out.extend(fragments_ppm_out_local)
-                        iar_out.extend(iar_out_local)
-                        s_id_out.extend(s_id_out_local)
+            #             index_out_local, hyperscore_out_local, hyperscore3_out_local, rt_shift_out_local, pep_count_msms_out_local, match_out_local, i_matched_out_local, fragments_ppm_out_local, iar_out_local, s_id_out_local = item
+            #             index_out.extend(index_out_local)
+            #             hyperscore_out.extend(hyperscore_out_local)
+            #             hyperscore3_out.extend(hyperscore3_out_local)
+            #             rt_shift_out.extend(rt_shift_out_local)
+            #             pep_count_msms_out.extend(pep_count_msms_out_local)
+            #             match_out.extend(match_out_local)
+            #             i_matched_out.extend(i_matched_out_local)
+            #             fragments_ppm_out.extend(fragments_ppm_out_local)
+            #             iar_out.extend(iar_out_local)
+            #             s_id_out.extend(s_id_out_local)
                         
-                for p in procs:
-                    p.join()
+            #     for p in procs:
+            #         p.join()
 
 
             index_out = np.array(index_out)
@@ -2267,9 +2516,12 @@ def process_peptides(args):
                 start = msms_rt_sorted.searchsorted(rt - shift)
                 end = msms_rt_sorted.searchsorted(rt + shift, side='right')
                 for RT, iso_down_int_val, iso_up_int_val, iso_down_val, iso_up_val in zip(msms_rt_sorted[start:end], iso_down_int[start:end], iso_up_int[start:end], iso_down[start:end], iso_up[start:end]):
-                    iso_range = list(range(mz_int - iso_down_int_val - 2, mz_int + iso_up_int_val + 2, 1))
-                    for mz_int_val in iso_range:
-                        for s in all_msms_int[RT].get(mz_int_val, []):
+                    iso_range, s = all_msms_int[RT]
+                    if mz_int in iso_range:
+                        if 1:
+                    # iso_range = list(range(mz_int - iso_down_int_val - 2, mz_int + iso_up_int_val + 2, 1))
+                    # for mz_int_val in iso_range:
+                        # for s in all_msms_int[RT].get(mz_int_val, []):
 
                             nm_ms2 = s['mz']
 
@@ -2362,42 +2614,7 @@ def process_peptides(args):
         if args['insource'] == 1:
 
 
-            # all_msms_int = defaultdict(dict)
-            # mzml_flag = True
-            # all_ms1_RTs = sorted(set(df1['rt']))
-
-            # df_features = df_features.sort_values(by='massCalib')
-            # for rt_cur_val in all_ms1_RTs:
-            #     tmp_features = df_features[(df_features['rtEnd'] >= rt_cur_val) & (df_features['rtStart'] <= rt_cur_val)]
-            #     z = dict()
-            #     z['m/z array'] = tmp_features['massCalib'].values + 1.0072765
-            #     z['intensity array'] = tmp_features['intensityApex'].values
-
-            #     if args['systematic_mass_shift']:
-            #         z['m/z array'] = z['m/z array'] * (1 - 1e-6 * args['systematic_mass_shift'])
-
-            #     z['precursorList'] = {'precursor': [{'selectedIonList': {'selectedIon': [{'selected ion m/z': 600, 'charge state': 2}, ]}}, ]}
-            #     z['id'] = tmp_features['id'].values[0]
-            #     z['RT'] = rt_cur_val
-
-            #     spectrum = ms2utils.preprocess_spectrum(z, options_for_ms2)
-            #     if spectrum is not None:
-            #         if mzml_flag:
-            #             RT = rt_cur_val
-            #             spectrum['mz'] = 600
-            #             mz_int = int(spectrum['mz'])
-            #         all_msms_int[RT].setdefault(mz_int, []).append(spectrum)
-            #         iso_up.append(9999)
-            #         iso_down.append(9999)
-
-
-            # # iso_up = 9999
-            # # iso_down = 9999
-
             all_msms_int = defaultdict(dict)
-            mzml_flag = True
-            # a = mzml.read(args['ms2mzml'], use_index=False)
-            # for z in a:
             for z in MS1OnlyMzML(source=args['ms2mzml']):
                 if z['ms level'] == 1:
 
@@ -2408,19 +2625,21 @@ def process_peptides(args):
 
                     spectrum = ms2utils.preprocess_spectrum(z, options_for_ms2)
                     if spectrum is not None:
-                        if mzml_flag:
-                            RT = float(z['scanList']['scan'][0]['scan start time'])
-                            spectrum['mz'] = 600
-                            mz_int = int(spectrum['mz'])
-                        all_msms_int[RT].setdefault(mz_int, []).append(spectrum)
+                        RT = float(z['scanList']['scan'][0]['scan start time'])
+                        spectrum['mz'] = 600
+                        mz_int = int(spectrum['mz'])
+                        # all_msms_int[RT].setdefault(mz_int, []).append(spectrum)
                         iso_up.append(9999)
                         iso_down.append(9999)
-
+                        iso_range = set(list(range(mz_int - ceil(iso_down[-1]) - 2, mz_int + ceil(iso_up[-1]) + 2, 1)))
+                        all_msms_int[RT] = (iso_range, spectrum)
 
         else:
 
             if not args['isowidth']:
                 iso_flag = False
+            else:
+                iso_flag = True
                 # iso_up = False
                 # iso_down = False
             # else:
@@ -2470,7 +2689,9 @@ def process_peptides(args):
 
                 
                         # all_msms_int[RT].append(spectrum)
-                        all_msms_int[RT].setdefault(mz_int, []).append(spectrum)
+                        # all_msms_int[RT].setdefault(mz_int, []).append(spectrum)
+                        iso_range = set(list(range(mz_int - ceil(iso_down[-1]) - 2, mz_int + ceil(iso_up[-1]) + 2, 1)))
+                        all_msms_int[RT] = (iso_range, spectrum)
         iso_up_int = np.array([ceil(iso_up_val) for iso_up_val in iso_up])
         iso_down_int = np.array([ceil(iso_up_val) for iso_up_val in iso_down])
         iso_up = np.array(iso_up)
@@ -2490,12 +2711,12 @@ def process_peptides(args):
         iso_down_int = iso_down_int[idx_for_sort]
 
 
-        n = args['nproc']
-        if n == 0:
-            try:
-                n = cpu_count()
-            except NotImplementedError:
-                n = 1
+        n = 1#args['nproc']
+        # if n == 0:
+        #     try:
+        #         n = cpu_count()
+        #     except NotImplementedError:
+        #         n = 1
 
 
         seqs_for_fragment_calibration = true_seqs_full_for_calibration
@@ -2916,7 +3137,8 @@ def process_peptides(args):
 
 
 
-        df1['G'] = df1['peptide'].apply(lambda x: seq_gmap[x])
+        # df1['G'] = df1['peptide'].apply(lambda x: seq_gmap[x])
+        df1['G'] = df1['peptide'].map(seq_gmap)
 
         # train = df1[~df1['decoy']]
         # train_extra = df1[df1['decoy']]
@@ -2987,7 +3209,7 @@ def process_peptides(args):
         df1u['qpreds'] = pd.qcut(df1u['preds'], 10, labels=range(10))
 
         qdict = dict()
-        for v in df1u.groupby('qpreds'):
+        for v in df1u.groupby('qpreds', observed=False):
             qdict[v[0]] = v[1]['preds'].max()
         df1['qpreds'] = 11
         for qv, pv in sorted(qdict.items(), key=lambda x: -x[0]):
@@ -3019,7 +3241,7 @@ def process_peptides(args):
     df1 = df1[df1['qpreds'] <= 10]
 
     resdict = {}
-    resdict['seqs'] = df1['seqs'].values
+    resdict['seqs'] = df1['seqs'].to_numpy(dtype=object)
     resdict['qpreds'] = df1['qpreds'].values
     resdict['ids'] = df1['ids'].values
 
@@ -3064,7 +3286,8 @@ def process_peptides(args):
 
 
     if args['semi'] == 1:
-        protsN_semi, pept_prot3, pept_prot_semi, protsN3 = utils.get_prot_pept_map_semi(args, pept_prot)
+        print(len(p1))
+        protsN_semi, pept_prot3, pept_prot_semi, protsN3 = utils.get_prot_pept_map_semi(args, pept_prot, p1)
 
         protsN_semi_backpep = dict()
         for origpep, peps in protsN_semi.items():
@@ -3073,7 +3296,7 @@ def process_peptides(args):
                     protsN_semi_backpep[pep] = origpep
 
         resdict_semi = get_resdict(pept_prot_semi, **kwargs)
-
+        print(len(resdict_semi['seqs']))
         # Add mass correction
 
         # Add instrument correction
@@ -3093,31 +3316,88 @@ def process_peptides(args):
 
 
 
-        p1 = set(resdict_semi['seqs'])
+
+
+
+
         pepdict = dict()
+        p1 = set(resdict_semi['seqs'])
         seqs_batch = list(p1)
+
         df_for_check = pd.DataFrame({
             'seq': seqs_batch,
-            'modifications': [utils.mods_for_deepLC(seq, aa_to_psi) for seq in seqs_batch],
+            # 'modifications': [utils.mods_for_deepLC(seq, aa_to_psi) for seq in seqs_batch],
         })
-        df_for_check['pr'] =  dlc.make_preds(seq_df=df_for_check)
+
+        nsx = [utils.mods_for_deepLC4(seq, trans_table) for seq in seqs_batch]
+        # nsx = [utils.mods_for_deepLC4(seq, aa_to_psi) for seq in seqs_batch]
+
+        psm_list_tmp = []
+        for idx, pepseq in enumerate(nsx):
+            psm_list_tmp.append(psm_utils.PSM(peptidoform=pepseq, spectrum_id=idx+1, retention_time=0))
+        psms_list_check = psm_utils.PSMList(psm_list=psm_list_tmp)
+
+        preds_all_check = deeplc.predict(psms_list_check, return_matrix=True)
+        calibrate_dict, rt_min_clip, rt_max_clip, model_idx = best_calib
+        preds2_check = preds_all_check[:, model_idx]
+        preds3 = utils.calibration_core2(preds2_check, calibrate_dict)
+        preds3 = preds3.clip(rt_min_clip, rt_max_clip)
+        df_for_check['pr'] =  preds3
+
+
         if args['rd_correction'] == 1:
             df_for_check['plen'] = df_for_check['seq'].apply(lambda x: len(x))
             df_for_check['pr'] = df_for_check.apply(lambda x: x['pr'] - rt_cor_dict[x['plen']], axis=1)
         pepdict_batch = df_for_check.set_index('seq')['pr'].to_dict()
         pepdict.update(pepdict_batch)
+        # pepdict.update(zip(df_for_check['seq'].to_numpy(), df_for_check['pr'].to_numpy()))
 
         rt_pred = np.array([pepdict[s] for s in resdict_semi['seqs']])
+        # seqs = resdict_semi['seqs']
+        # rt_pred = np.fromiter(map(pepdict.__getitem__, seqs), dtype=np.float64, count=len(seqs))
+        rt_pred = rt_pred.clip(rt_min_clip, rt_max_clip)
+
+
+
+        # rt_diff = np.array([rts[iorig] for iorig in resdict['iorig']]) - rt_pred
         rt_diff = rt_pred - np.array([rts[iorig] for iorig in resdict_semi['iorig']]) - XRT_shift
+        # rt_diff = resdict['rt'] - rt_pred
         e_all = (rt_diff) ** 2 / (RT_sigma ** 2)
         r = 9.0
         e_ind = e_all <= r
+
         resdict_semi = filter_results(resdict_semi, e_ind)
 
 
+
+        # Update for DeepLC v4.
+
+        # p1 = set(resdict_semi['seqs'])
+        # pepdict = dict()
+        # seqs_batch = list(p1)
+        # df_for_check = pd.DataFrame({
+        #     'seq': seqs_batch,
+        #     'modifications': [utils.mods_for_deepLC(seq, aa_to_psi) for seq in seqs_batch],
+        # })
+        # df_for_check['pr'] =  dlc.make_preds(seq_df=df_for_check)
+        # if args['rd_correction'] == 1:
+        #     df_for_check['plen'] = df_for_check['seq'].apply(lambda x: len(x))
+        #     df_for_check['pr'] = df_for_check.apply(lambda x: x['pr'] - rt_cor_dict[x['plen']], axis=1)
+        # pepdict_batch = df_for_check.set_index('seq')['pr'].to_dict()
+        # pepdict.update(pepdict_batch)
+
+        # rt_pred = np.array([pepdict[s] for s in resdict_semi['seqs']])
+        # rt_diff = rt_pred - np.array([rts[iorig] for iorig in resdict_semi['iorig']]) - XRT_shift
+        # e_all = (rt_diff) ** 2 / (RT_sigma ** 2)
+        # r = 9.0
+        # e_ind = e_all <= r
+        # resdict_semi = filter_results(resdict_semi, e_ind)
+
+
         with open(base_out_name + '_PFMs_extended.tsv', 'w') as output:
-            output.write('sequence\tmass diff\tRT diff\tpeak_id\tIntensity\tIntensitySum\tnScans\tnIsotopes\tproteins\tm/z\tRT\taveragineCorr\tcharge\tion_mobility\n')
-            for seq, md, rtd, iorig in zip(resdict_semi['seqs'], resdict_semi['md'], rt_diff, resdict_semi['iorig']):
+            output.write('sequence\tmass diff\tRT diff\tpeak_id\tIntensity\tIntensitySum\tnScans\tnIsotopes\tproteins\tpeptides\tm/z\tRT\taveragineCorr\tcharge\tion_mobility\n')
+            # for seq, md, rtd, iorig in zip(resdict_semi['seqs'], resdict_semi['md'], rt_diff, resdict_semi['iorig']):
+            for seq, md, rtd, iorig in zip(resdict_semi['seqs'], resdict_semi['md'], resdict_semi['md'], resdict_semi['iorig']):
                 peak_id = ids[iorig]
                 I = Is[iorig]
                 Isum = Isums[iorig]
@@ -3128,7 +3408,7 @@ def process_peptides(args):
                 av = avraw[iorig]
                 ch = charges[iorig]
                 im = imraw[iorig]
-                output.write('\t'.join((seq, str(md), str(rtd), str(peak_id), str(I), str(Isum), str(nScans), str(nIsotopes), ';'.join(pept_prot_semi[seq]), str(mzr), str(rtr), str(av), str(ch), str(im))) + '\n')
+                output.write('\t'.join((seq, str(md), str(rtd), str(peak_id), str(I), str(Isum), str(nScans), str(nIsotopes), ';'.join(pept_prot_semi[seq]), ';'.join(pept_prot3[seq]), str(mzr), str(rtr), str(av), str(ch), str(im))) + '\n')
 
 
     logger.info('The search for file %s is finished.', base_out_name)
@@ -3165,6 +3445,16 @@ def worker(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_ke
         banned_pids_total = set()
 
         if len(p1):
+
+            n_map_dict = defaultdict(list)
+            for k, v in protsN.items():
+                n_map_dict[v].append(k)
+
+            decoy_set = {k for k in protsN if isdecoy_key(k)}
+            top100decoy_N = sum(protsN[k] for k in decoy_set)
+            names_arr = np.array(list(protsN.keys()))
+            n_arr = np.array([protsN[k] for k in names_arr])
+
             prots_spc_final = dict()
             prots_spc_copy = False
             prots_spc2 = False
@@ -3173,9 +3463,9 @@ def worker(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_ke
 
             prev_best_score = 1e6
 
-            names_arr = False
+            # names_arr = False
             tmp_spc_new = False
-            decoy_set = False
+            # decoy_set = False
 
             cnt_target_final = 0
             cnt_decoy_final = 0
@@ -3184,34 +3474,33 @@ def worker(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_ke
                 if not prots_spc2:
 
                     best_match_dict = dict()
-                    n_map_dict = defaultdict(list)
-                    for k, v in protsN.items():
-                        n_map_dict[v].append(k)
 
-                    decoy_set = set()
-                    for k in protsN:
-                        if isdecoy_key(k):
-                            decoy_set.add(k)
+                    # decoy_set = set()
+                    # for k in protsN:
+                    #     if isdecoy_key(k):
+                    #         decoy_set.add(k)
                     # decoy_set = list(decoy_set)
 
 
                     prots_spc2 = defaultdict(set)
-                    for pep, proteins in pept_prot.items():
-                        if pep in p1:
-                            for protein in proteins:
-                                if protein == features_dict[pep][0]:
-                                    prots_spc2[protein].add(pep)
+                    # for pep, proteins in pept_prot.items():
+                    #     if pep in p1:
+                    for pep in p1:
+                        proteins = pept_prot[pep]
+                        for protein in proteins:
+                            if protein == features_dict[pep][0]:
+                                prots_spc2[protein].add(pep)
+                    unstable_prots = set(prots_spc2.keys())
 
                     for k in protsN:
                         if k not in prots_spc2:
                             prots_spc2[k] = set([])
                     prots_spc2 = dict(prots_spc2)
-                    unstable_prots = set(prots_spc2.keys())
 
-                    top100decoy_N = sum([val for key, val in protsN.items() if isdecoy_key(key)])
+                    # top100decoy_N = sum([val for key, val in protsN.items() if isdecoy_key(key)])
 
-                    names_arr = np.array(list(prots_spc2.keys()))
-                    n_arr = np.array([protsN[k] for k in names_arr])
+                    # names_arr = np.array(list(prots_spc2.keys()))
+                    # n_arr = np.array([protsN[k] for k in names_arr])
 
                     tmp_spc_new = dict((k, len(v)) for k, v in prots_spc2.items())
 
@@ -3237,11 +3526,15 @@ def worker(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_ke
                 n_change = set(protsN[k] for k in unstable_prots)
                 if len(best_match_dict) == 0:
                     n_change = sorted(n_change)
+
+
+                get_spc = prots_spc.get
                 for n_val in n_change:
-                    for k in n_map_dict[n_val]:
-                        v = prots_spc[k]
-                        if n_val not in best_match_dict or v > prots_spc[best_match_dict[n_val]]:
-                            best_match_dict[n_val] = k
+                    cur_best = best_match_dict.get(n_val)
+                    if cur_best is None or cur_best in unstable_prots:
+                        best_match_dict[n_val] = max(n_map_dict[n_val], key=get_spc)
+
+
                 n_arr_small = []
                 names_arr_small = []
                 v_arr_small = []
@@ -3257,15 +3550,20 @@ def worker(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_ke
                         names_arr_small.append(v)
                         v_arr_small.append(prots_spc[v])
 
-                prots_spc_basic = dict()
+                # prots_spc_basic = dict()
                 all_pvals = utils.calc_sf_all(np.array(v_arr_small), n_arr_small, p)
 
-                for idx, k in enumerate(names_arr_small):
-                    prots_spc_basic[k] = all_pvals[idx]
+                # for idx, k in enumerate(names_arr_small):
+                #     prots_spc_basic[k] = all_pvals[idx]
 
-                best_prot = utils.keywithmaxval(prots_spc_basic)
+                # best_prot = utils.keywithmaxval(prots_spc_basic)
+                # best_score = min(prots_spc_basic[best_prot], prev_best_score)
 
-                best_score = min(prots_spc_basic[best_prot], prev_best_score)
+                best_idx = int(np.argmax(all_pvals))
+                best_prot = names_arr_small[best_idx]
+                best_score = float(all_pvals[best_idx])
+
+
                 prev_best_score = best_score
 
                 unstable_prots = set()
@@ -3296,7 +3594,7 @@ def worker(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_ke
                         cnt_target_final += 1
 
                 else:
-
+                    prots_spc_basic = dict()
                     v_arr = np.array([prots_spc[k] for k in names_arr])
                     all_pvals = utils.calc_sf_all(v_arr, n_arr, p)
                     for idx, k in enumerate(names_arr):
@@ -3308,7 +3606,7 @@ def worker(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_ke
 
                     break
 
-                prots_spc_basic[best_prot] = 0
+                # prots_spc_basic[best_prot] = 0
 
                 try:
                     prot_fdr = cnt_decoy_final / cnt_target_final
@@ -3317,6 +3615,7 @@ def worker(qin, qout, mass_diff, rt_diff, resdict, protsN, pept_prot, isdecoy_ke
                     prot_fdr = 100.0
                 if prot_fdr >= 12.5 * fdr:
 
+                    prots_spc_basic = dict()
                     v_arr = np.array([prots_spc[k] for k in names_arr])
                     all_pvals = utils.calc_sf_all(v_arr, n_arr, p)
                     for idx, k in enumerate(names_arr):

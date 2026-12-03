@@ -447,14 +447,16 @@ def write_pepxml(inputfile, args, df1, pept_prot):
         s = etree.tostring(root, pretty_print=True)
         output.write(s)
 
-def mods_for_deepLC4(seq, aa_to_psi):
-    out = ''
-    for aa in seq:
-        if aa in aa_to_psi:
-            out += aa + '[%s]' % (aa_to_psi[aa], )
-        else:
-            out += aa
-    return out
+def mods_for_deepLC4(seq, trans_table):
+    return seq.translate(trans_table)
+# def mods_for_deepLC4(seq, aa_to_psi):
+#     out = ''
+#     for aa in seq:
+#         if aa in aa_to_psi:
+#             out += aa + '[%s]' % (aa_to_psi[aa], )
+#         else:
+#             out += aa
+#     return out
 
 def mods_for_deepLC(seq, aa_to_psi):
     if 'Nterm' in aa_to_psi:
@@ -908,8 +910,7 @@ def get_prot_pept_map_semi2(args):
     return protsN, pept_prot, ml_correction
 
 
-def get_prot_pept_map_semi(args, pept_prot):
-
+def get_prot_pept_map_semi(args, pept_prot, p1):
 
     prefix = args['prefix']
     minlen = args['lmin']
@@ -923,25 +924,27 @@ def get_prot_pept_map_semi(args, pept_prot):
     # split_aa = {'F', 'Y', 'W', 'M'}
 
     for pep, prots in pept_prot.items():
-        # for idx, pa in enumerate(pep):
-        for idx in range(len(pep)-1):
-            # if pa in split_aa:
-            if 1:
-                pl = pep[:idx+1]
-                pr = pep[idx+1:]
-                if minlen <= len(pl) <= maxlen:
-                    pept_prot2.setdefault(pl, set()).add(pep)
-                    pept_prot3[pl].update(prots)
-                    protsN2.setdefault(pep, set()).add(pl)
-                    for prot in prots:
-                        protsN3.setdefault(prot, set()).add(pl)
 
-                if minlen <= len(pr) <= maxlen:
-                    pept_prot2.setdefault(pr, set()).add(pep)
-                    pept_prot3[pr].update(prots)
-                    protsN2.setdefault(pep, set()).add(pr)
-                    for prot in prots:
-                        protsN3.setdefault(prot, set()).add(pr)
+        if pep in p1:
+            # for idx, pa in enumerate(pep):
+            for idx in range(len(pep)-1):
+                # if pa in split_aa:
+                if 1:
+                    pl = pep[:idx+1]
+                    pr = pep[idx+1:]
+                    if minlen <= len(pl) <= maxlen:
+                        pept_prot2.setdefault(pl, set()).add(pep)
+                        pept_prot3[pl].update(prots)
+                        protsN2.setdefault(pep, set()).add(pl)
+                        for prot in prots:
+                            protsN3.setdefault(prot, set()).add(pl)
+
+                    if minlen <= len(pr) <= maxlen:
+                        pept_prot2.setdefault(pr, set()).add(pep)
+                        pept_prot3[pr].update(prots)
+                        protsN2.setdefault(pep, set()).add(pr)
+                        for prot in prots:
+                            protsN3.setdefault(prot, set()).add(pr)
     for k, v in protsN3.items():
         protsN3[k] = len(v)
 
@@ -995,12 +998,12 @@ def convert_tandem_cleave_rule_to_regexp(cleavage_rule):
     return '|'.join(out_rules)
 
 
-def keywithmaxval(d):
-     """ a) create a list of the dict's keys and values;
-         b) return the key with the max value"""
-     v=list(d.values())
-     k=list(d.keys())
-     return k[v.index(max(v))]
+# def keywithmaxval(d):
+#      """ a) create a list of the dict's keys and values;
+#          b) return the key with the max value"""
+#      v=list(d.values())
+#      k=list(d.keys())
+#      return k[v.index(max(v))]
 
 def calc_sf_all(v, n, p, prev_best_score=False, p_array=False):
     if p_array:
@@ -1015,39 +1018,84 @@ def calc_sf_all(v, n, p, prev_best_score=False, p_array=False):
 
 
 
-def calibration_core2(uncal_preds,cal_dict):
-    l_preds = len(uncal_preds)
-    if l_preds == 0:
+# def calibration_core2(uncal_preds,cal_dict):
+#     l_preds = len(uncal_preds)
+#     if l_preds == 0:
+#         return np.array([])
+#     sorted_keys = sorted(cal_dict.keys())[::-1]
+#     keys_for_calib = np.array([sorted_keys[0]] * l_preds)
+#     for kk in sorted_keys:
+#         keys_for_calib[uncal_preds <= kk] = kk
+#     cal_preds = [cal_dict[kk][0] * (uncal_pred) + cal_dict[kk][1] for uncal_pred, kk in zip(uncal_preds, keys_for_calib)]
+#     return np.array(cal_preds)
+
+def calibration_core2(uncal_preds, cal_dict):
+    uncal_preds = np.asarray(uncal_preds)
+    if uncal_preds.size == 0:
         return np.array([])
-    sorted_keys = sorted(cal_dict.keys())[::-1]
-    keys_for_calib = np.array([sorted_keys[0]] * l_preds)
-    for kk in sorted_keys:
-        keys_for_calib[uncal_preds <= kk] = kk
-    cal_preds = [cal_dict[kk][0] * (uncal_pred) + cal_dict[kk][1] for uncal_pred, kk in zip(uncal_preds, keys_for_calib)]
-    return np.array(cal_preds)
+
+    keys = np.array(sorted(cal_dict.keys()))
+    coeffs = np.array([cal_dict[k] for k in keys])
+    slopes = coeffs[:, 0]
+    intercepts = coeffs[:, 1]
+
+    idx = np.searchsorted(keys, uncal_preds, side='left')
+    idx = np.clip(idx, 0, len(keys) - 1)
+
+    return slopes[idx] * uncal_preds + intercepts[idx]
+
+
+# def calibrate_preds_func_for_sorted(
+#                          measured_tr,
+#                          predicted_tr,
+#                         split_cal=50):
+
+#     mtr_mean = []
+#     ptr_mean = []
+
+#     calibrate_dict = {}
+    
+#     for mtr, ptr in zip(np.array_split(measured_tr, split_cal), np.array_split(predicted_tr, split_cal)):
+#         mtr_mean.append(np.median(mtr))
+#         ptr_mean.append(np.median(ptr))
+
+#     for i in range(0, len(ptr_mean)-1):
+#         delta_ptr = ptr_mean[i + 1] - ptr_mean[i]
+#         delta_mtr = mtr_mean[i + 1] - mtr_mean[i]
+
+#         slope = delta_mtr / delta_ptr
+#         intercept = (-1*(ptr_mean[i]*slope))+mtr_mean[i]
+
+#         calibrate_dict[ptr_mean[i + 1]] = [slope, intercept]
+
+#     return calibrate_dict
+
+def _chunked_median(arr, split_cal):
+    n_each, extras = divmod(len(arr), split_cal)
+    split_point = extras * (n_each + 1)
+    out = np.empty(split_cal, dtype=np.float64)
+    
+    if extras > 0:
+        out[:extras] = np.median(arr[:split_point].reshape(extras, n_each + 1), axis=1)
+    out[extras:] = np.median(arr[split_point:].reshape(split_cal - extras, n_each), axis=1)
+    return out
 
 
 def calibrate_preds_func_for_sorted(
-                         measured_tr,
-                         predicted_tr,
-                        split_cal=50):
+    measured_tr,
+    predicted_tr,
+    split_cal=50,
+    precomputed_mtr_mean=None,
+):
+    ptr_mean = _chunked_median(predicted_tr, split_cal)
+    mtr_mean = (
+        precomputed_mtr_mean
+        if precomputed_mtr_mean is not None
+        else _chunked_median(measured_tr, split_cal)
+    )
 
-    mtr_mean = []
-    ptr_mean = []
-
-    calibrate_dict = {}
-    
-    for mtr, ptr in zip(np.array_split(measured_tr, split_cal), np.array_split(predicted_tr, split_cal)):
-        mtr_mean.append(np.median(mtr))
-        ptr_mean.append(np.median(ptr))
-
-    for i in range(0, len(ptr_mean)-1):
-        delta_ptr = ptr_mean[i + 1] - ptr_mean[i]
-        delta_mtr = mtr_mean[i + 1] - mtr_mean[i]
-
-        slope = delta_mtr / delta_ptr
-        intercept = (-1*(ptr_mean[i]*slope))+mtr_mean[i]
-
-        calibrate_dict[ptr_mean[i + 1]] = [slope, intercept]
-
-    return calibrate_dict
+    delta_ptr = np.diff(ptr_mean)
+    delta_mtr = np.diff(mtr_mean)
+    slopes = delta_mtr / delta_ptr
+    intercepts = mtr_mean[:-1] - ptr_mean[:-1] * slopes
+    return dict(zip(ptr_mean[1:], zip(slopes, intercepts)))
