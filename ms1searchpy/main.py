@@ -117,6 +117,33 @@ def RNHS3(spectrum, theoretical, acc, acc_ppm=False, position=False):
     return {'i_matched': i_matched, 'score': outscore, 'match': match, 'sumI': sumI, 'dist': dist_all, 'total_matched': total_matched, 'score_std': 0, 'RNHS': score}
 
 
+
+
+def getlabel(decoy):
+    return -1 if decoy else 1
+
+
+
+def get_features_for_pin(dataframe):
+    feature_columns = dataframe.columns
+    columns_to_remove = []
+    for feature in feature_columns:
+        if feature not in ['SpecId', 'Label', 'ScanNr', 'Peptide', 'Proteins',
+                            'md', 'mods', 'Is', 'Scans', 'Isotopes', 'mzraw', 'nmasses', 'rt',
+                        'av', 'ch', 'im', 'mass_diff', 'rt_diff', 'plen', 
+                        'rt_diff_abs', 'rt_diff_abs_pdiff', 'rt_diff_abs_prank', 'rt_diff_abs_pnorm',
+                        'mass_diff_abs', 'mass_diff_abs_pdiff', 'mass_diff_abs_pnorm',
+                        'id_count', 'hyperscore', 'hyperscore3', 'b_count', 'y_count',
+                        'sf', 'massdiff_ppm', 
+                        'Sulfur.Signal', 'Sulfur.feature_2', 'c_MC', 'sulfur_score',
+                        ]:
+            if not feature.startswith('mass shift'):
+                if not feature.startswith('c_'):
+                    columns_to_remove.append(feature)
+    feature_columns = feature_columns.drop(columns_to_remove)
+    return feature_columns
+
+
 def get_best_model(deeplc_path, trans_table, ns, nr, ns2, nr2, false_seqs, true_seqs_full_for_calibration, false_ids, false_rts, args):
 
     if deeplc_path:
@@ -3227,6 +3254,43 @@ def process_peptides(args):
 
 
     df1.to_csv(base_out_name + '_PFMs_ML.tsv', sep='\t', index=False)
+
+    if args['write_pin']:
+        outfile = base_out_name + '_PFMs_ML.pin'
+        df1_pin = df1.copy()
+
+        df1_pin['Label'] = df1_pin['decoy'].apply(getlabel)
+        df1_pin['index'] = df1_pin.index
+        df1_pin['SpecId'] = df1_pin['index'] + 1
+        df1_pin['ScanNr'] = df1_pin['index'] + 1
+        
+        df1_pin['Peptide'] = df1_pin['seqs'].apply(lambda x: 'K.' + x + '.K')
+        df1_pin['Proteins'] = df1_pin['proteins']
+
+        df00 = df1_pin[get_features_for_pin(df1_pin)]
+        df00_col = list(df00.columns.values)
+        df00_col.remove('SpecId')
+        df00_col.remove('Label')
+        df00_col.remove('ScanNr')
+        df00_col.remove('Peptide')
+        df00_col.remove('Proteins')
+        
+        df00_col.insert(0, 'ScanNr')
+        df00_col.insert(0, 'Label')
+        df00_col.insert(0, 'SpecId')
+        df00_col.append('Peptide')
+        df00_col.append('Proteins')
+        
+        dft = df00.reindex(columns=df00_col)
+        dft.to_csv(path_or_buf=outfile, index=False, sep='\t')
+        with open(outfile, 'r') as f :
+            lines = list(f.readlines())
+        outf = open(outfile, 'w')
+        for l in lines:
+            tmp = l.split('\t')
+            outf.write('\t'.join(tmp[:-1]) + '\t' + '\t'.join(tmp[-1].split(';')))
+        outf.close()
+
 
 
     if args['write_pepxml']:

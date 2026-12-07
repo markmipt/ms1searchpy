@@ -56,6 +56,7 @@ def run():
     parser.add_argument('-md_correction', help='Can be Orbi, Icr or Tof. Sqrt, Linear or Uniform mass error normalization, respectively.', default='Orbi')
     parser.add_argument('-rd_correction', help='1 - RT error correction by mz intervals; 0 - no correction', default=0, type=int)
     parser.add_argument('-ms2pip', help='msallsearchpy: Use MS2PIP for theoretical spectra generation', default=0, type=int)
+    parser.add_argument('-write_pin', help='Write .pin (for Percolator) output file', default=0, type=int)
     parser.add_argument('-write_pepxml', help='EXPERIMENTAL. Write pepxml output file', default=0, type=int)
     parser.add_argument('-use_sulfur', help='EXPERIMENTAL. use_sulfur', default=0, type=int)
     parser.add_argument('-check_unique', help='EXPERIMENTAL. check_unique', default=1, type=int)
